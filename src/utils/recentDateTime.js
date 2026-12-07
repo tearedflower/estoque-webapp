@@ -17,3 +17,14 @@ export function formatRecentDateTime(value, now = new Date()) {
   const days = Math.floor(hours / 24)
   return `há ${days} ${days === 1 ? 'dia' : 'dias'}`
 }
+
+export function todayInputValue(now = new Date()) {
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * MINUTE_MS)
+  return local.toISOString().slice(0, 10)
+}
+
+export function movementDateFields(date) {
+  return date && date !== todayInputValue()
+    ? { date: new Date(`${date}T12:00:00`).toISOString() }
+    : {}
+}

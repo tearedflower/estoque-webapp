@@ -56,6 +56,7 @@ export function useMovements() {
     })
     const created = result.movements || []
     movements.value.unshift(...(result.initialMovements || []), ...created)
+    if (created.some(movement => movement.currentStock !== undefined)) await loadData().catch(() => {})
     return created
   }
 

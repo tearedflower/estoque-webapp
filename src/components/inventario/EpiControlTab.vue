@@ -6,14 +6,15 @@ import { personStatusLabel, usePeople } from '../../composables/usePeople.js'
 import { useMovements } from '../../composables/useMovements.js'
 import { useEpis } from '../../composables/useEpis.js'
 import { useToast } from '../../composables/useToast.js'
-import { catalogRowsForTarget, createEpiMovementLookup, epiRuleMatchesPerson, matchesAllowedCa, matchesRequiredEpiAttributes } from '../../utils/epiSheet.js'
-import { epiControlCsv } from '../../utils/epiControlCsv.js'
+import { movementDateFields, todayInputValue } from '../../utils/recentDateTime.js'
+import { variationAttributeRows } from '../../utils/attributes.js'
+import { matchesSearchTokens, searchTokens } from '../../utils/globalSearch.js'
+import { catalogRowsForTarget, createEpiMovementLookup, epiQuantityKey, epiRuleMatchesPerson, epiVariationCa, findEpiAlternativePeriod, matchesAllowedCa, matchesEpiAlternative, matchesHistoricalEpiDelivery, matchesRequiredEpiAttributes } from '../../utils/epiSheet.js'
 import AttributeBadges from '../ui/AttributeBadges.vue'
 import AppDialog from '../ui/AppDialog.vue'
 import AppButton from '../ui/AppButton.vue'
 import EpiSheetDialog from './EpiSheetDialog.vue'
 
-const emit = defineEmits(['quick-movement'])
 defineProps({ canOperate: { type: Boolean, default: false } })
 
 const { items, variations } = useItems()
@@ -26,10 +27,17 @@ const { success, error } = useToast()
 const isAdmin = inject('isAdmin')
 
 const search = ref('')
+const exportingWorkbook = ref(false)
 const statusFilters = ref([])
 const controlView = ref('list')
-const groupBy = ref([])
-const expandedGroupKeys = ref(new Set())
+const controlViews = [
+  { id: 'list', label: 'Lista' },
+  { id: 'roles', label: 'Resumo por cargo' },
+  { id: 'people', label: 'Pessoas por cargo' },
+  { id: 'pending', label: 'Pendências detalhadas' },
+]
+const summaryView = computed(() => controlView.value === 'roles' || controlView.value === 'people')
+const detailedPendingView = computed(() => controlView.value === 'pending')
 const personStatusFilter = ref('ativo')
 const currentPage = ref(1)
 const pageSize = ref(20)
@@ -40,10 +48,15 @@ const editingHistoryMovement = ref(null)
 const historyEditForm = ref({ qty: '', date: '', docRef: '', note: '' })
 const historyEditSaving = ref(false)
 const sheetOpen = ref(false)
+const totalsOpen = ref(false)
 const bulkOpen = ref(false)
 const bulkSubmitting = ref(false)
+const bulkDeliveryDate = ref(todayInputValue())
 const selectedRecordKeys = ref([])
+const deliveryRecordKeys = ref([])
 const bulkChoices = ref({})
+const bulkPickerKey = ref(null)
+const bulkPickerSearch = ref('')
 
 const targetTypeLabels = {
   grupo: 'Grupo',
@@ -54,6 +67,7 @@ const targetTypeLabels = {
 }
 
 const statusConfig = {
+  'Prazo a definir': { label: 'Prazo a definir', pill: 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300' },
   'Sem periodicidade': { label: 'Sem periodicidade', pill: 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300' },
   Inativo: { label: 'Inativo — não conta', pill: 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300' },
   Pendente: {
@@ -95,12 +109,16 @@ function targetFromRule(rule) {
     targetKey: rule.targetKey,
     targetLabel: rule.targetLabel,
     allowedCas: rule.allowedCas,
+    alternative: rule.alternative,
+    historicalAlternative: rule.historicalAlternative,
     requiredAttributes: rule.requiredAttributes,
   }
 }
 
-function targetMatchesMovement(target, movement) {
+function targetMatchesMovement(target, movement, includeTransition = false) {
   if (!target || !movement || movement.type !== 'saida') return false
+  if (matchesEpiAlternative(target.alternative, movement.variationId, movement.itemId, movement.variationValues, movement.variationExtras)) return true
+  if (includeTransition && matchesHistoricalEpiDelivery(target.historicalAlternative, movement)) return true
   if (!matchesAllowedCa(target, movement.variationValues, movement.variationExtras)) return false
   const variation = variationById.value.get(movement.variationId)
   const values = { ...variation?.values, ...movement.variationValues }
@@ -137,7 +155,8 @@ function formatDate(value) {
 
 function epiStatus(record) {
   if (!record.rule.active) return 'Inativo'
-  if (Number(record.rule.days) === 0) return 'Sem periodicidade'
+  if (record.usedAlternative && !record.period) return 'Prazo a definir'
+  if (!record.usedAlternative && Number(record.rule.days) === 0) return 'Sem periodicidade'
   if (!record.movement) return 'Pendente'
   if (!record.dueDate) return 'Em dia'
   const today = new Date()
@@ -149,12 +168,6 @@ function epiStatus(record) {
   if (daysLeft <= 7) return 'Vence em breve'
   if (daysLeft <= 30) return 'Programar troca'
   return 'Em dia'
-}
-
-function variationLabel(variation, item) {
-  const attrs = Object.entries(variation.values || {}).map(([key, value]) => `${key}: ${value}`)
-  const extras = Object.entries(variation.extras || {}).map(([key, value]) => `${key}: ${value}`)
-  return [item?.name, ...attrs, ...extras].filter(Boolean).join(' / ')
 }
 
 const personStatusTabs = [
@@ -172,11 +185,6 @@ function readableTargetLabel(rule) {
   return parts[parts.length - 1] || label
 }
 
-function resolveQuickTarget(rule) {
-  const matches = targetRows(rule)
-  return matches.length === 1 ? matches[0] : null
-}
-
 const catalogRowsByRule = computed(() => new Map(roleRules.value.map(rule => [
   rule, catalogRowsForTarget(items.value, variations.value, rule),
 ])))
@@ -186,8 +194,8 @@ function targetRows(rule) {
   return catalogRowsByRule.value.get(rule) ?? catalogRowsForTarget(items.value, variations.value, rule)
 }
 
-function matchingMovements(personMovements, target) {
-  return personMovements.filter(movement => targetMatchesMovement(target, movement))
+function matchingMovements(personMovements, target, includeTransition = false) {
+  return personMovements.filter(movement => targetMatchesMovement(target, movement, includeTransition))
     .sort((a, b) => new Date(b.date) - new Date(a.date))
 }
 
@@ -210,9 +218,10 @@ const records = computed(() => {
       if (!targetRows(rule).length) continue
       const target = targetFromRule(rule)
       const movement = matchingMovements(personMovements, target)[0] || null
-      const period = periodForRule(rule)
+      const usedAlternative = movement && matchesEpiAlternative(rule.alternative, movement.variationId, movement.itemId, movement.variationValues, movement.variationExtras)
+      const period = usedAlternative ? findEpiAlternativePeriod(rule.alternative, activePeriodicities.value) : periodForRule(rule)
       const dueDate = movement && period ? addDays(movement.date, period.days) : null
-      const record = { person: { ...person, status: personStatus }, rule, movement, period, dueDate }
+      const record = { person: { ...person, status: personStatus }, rule, movement, usedAlternative, period, dueDate }
       rows.push({ ...record, status: epiStatus(record) })
     }
   }
@@ -223,18 +232,21 @@ const records = computed(() => {
 })
 
 const searchedRecords = computed(() => {
-  const q = normalize(search.value)
-  if (!q) return records.value
-  return records.value.filter(record => [
+  const tokens = searchTokens(search.value)
+  if (!tokens.length) return records.value
+  return records.value.filter(record => matchesSearchTokens([
     record.person.name,
     record.person.role,
     sectorByRole.value.get(normalize(record.person.role)),
     personStatusLabel(record.person.status),
     record.rule.targetLabel,
     record.rule.targetKey,
+    itemById.value.get(record.rule.alternative?.itemId)?.name,
+    record.rule.alternative?.ca,
     record.movement?.itemName,
     record.status,
-  ].some(value => normalize(value).includes(q)))
+    statusConfig[record.status]?.label,
+  ].join(' '), tokens))
 })
 
 const statusesByFilter = {
@@ -261,7 +273,7 @@ const counts = computed(() => {
   }
 })
 
-const filterTabs = computed(() => [
+const statusOptions = computed(() => [
   { id: 'all', label: 'Todos', count: counts.value.all },
   { id: 'attention', label: 'Precisam trocar', count: counts.value.attention },
   { id: 'ok', label: 'Em dia', count: counts.value.ok },
@@ -271,11 +283,15 @@ const filterTabs = computed(() => [
   { id: 'expired', label: 'Vencidos', count: counts.value.expired },
   { id: 'inactive', label: 'Inativos (não contam)', count: counts.value.inactive },
 ])
+const selectedStatusLabel = computed(() => {
+  if (statusFilters.value.length > 1) return `${statusFilters.value.length} selecionados`
+  return statusOptions.value.find(option => option.id === (statusFilters.value[0] || 'all'))?.label
+})
 
-
-function toggleStatusFilter(filterId) {
+function toggleStatusFilter(filterId, input) {
   if (filterId === 'all') {
     statusFilters.value = []
+    input.checked = true
     return
   }
   statusFilters.value = statusFilters.value.includes(filterId)
@@ -298,100 +314,138 @@ const filteredRecords = computed(() => {
   )
 })
 
-const groupOptions = [
-  { id: 'sector', label: 'Setor', unit: 'setores' },
-  { id: 'epi', label: 'Tipo de EPI', unit: 'tipos de EPI' },
-  { id: 'person', label: 'Nome', unit: 'pessoas' },
-]
-const showPersonColumn = computed(() => controlView.value === 'list' || !groupBy.value.includes('person'))
-
-function toggleGroupBy(field) {
-  if (!groupBy.value.includes(field)) {
-    groupBy.value = [...groupBy.value, field]
-  } else {
-    groupBy.value = groupBy.value.filter(selected => selected !== field)
-  }
+const roleCollator = new Intl.Collator('pt-BR', { sensitivity: 'base', numeric: true })
+function requiresDelivery(record) {
+  return statusesByFilter.attention.includes(record.status)
 }
 
-function groupLabelFor(field, record) {
-  if (field === 'sector') return sectorByRole.value.get(normalize(record.person.role)) || 'Sem setor vinculado'
-  if (field === 'epi') {
-    const { rule } = record
-    return itemById.value.get(rule.targetKey)?.name || targetVariationRow(rule)?.item.name ||
-      rule.targetKey.split('|').at(-1) || readableTargetLabel(rule)
+const pendingRecords = computed(() => searchedRecords.value
+  .filter(requiresDelivery)
+  .sort((a, b) => roleCollator.compare(a.person.role || '', b.person.role || '')))
+const visibleRecords = computed(() => controlView.value === 'list' ? filteredRecords.value : pendingRecords.value)
+
+const pendingRules = computed(() => [...new Set(pendingRecords.value.map(record => record.rule))])
+const pendingEpiInfo = computed(() => new Map(pendingRules.value.map(rule => {
+  const candidates = targetRows(rule)
+  const exact = targetVariationRow(rule)
+  const candidatesCas = rule.allowedCas ?? candidates.map(({ variation }) => epiVariationCa(variation.values, variation.extras))
+  const caList = [...new Set(candidatesCas)].filter(Boolean).sort(roleCollator.compare)
+  const label = exact?.item.name || readableTargetLabel(rule)
+  const model = exact?.variation.values?.Modelo || exact?.variation.extras?.Modelo || ''
+  const cas = [...caList, ...(candidatesCas.includes('') ? ['Sem CA'] : [])].join(' / ')
+  const unit = [...new Set(candidates.map(({ item }) => item.unit).filter(Boolean))].join(' / ')
+  const key = JSON.stringify([rule.targetType, rule.targetKey, cas, unit])
+  return [rule, { key, label, model, cas, unit }]
+})))
+
+const pendingTotals = computed(() => {
+  const people = new Set()
+  const equipment = new Map()
+  for (const { person, rule } of pendingRecords.value) {
+    people.add(person.id)
+    const epi = pendingEpiInfo.value.get(rule)
+    const key = epiQuantityKey(epi)
+    if (!equipment.has(key)) equipment.set(key, { key, label: epi.label, unit: epi.unit, quantity: 0 })
+    equipment.get(key).quantity += Number(rule.quantity || 1)
   }
-  return record.person.name
-}
-
-function buildResultGroups(records, fields, path = []) {
-  const [field, ...remainingFields] = fields
-  const groups = new Map()
-  for (const record of records) {
-    const label = groupLabelFor(field, record)
-    const value = field === 'person' ? record.person.id : normalize(label)
-    if (!groups.has(value)) groups.set(value, { label, records: [] })
-    groups.get(value).records.push(record)
+  return {
+    people: people.size,
+    count: pendingRecords.value.length,
+    equipment: [...equipment.values()].sort((a, b) => roleCollator.compare(a.label, b.label)),
   }
-  return [...groups.entries()]
-    .map(([value, group]) => {
-      const groupPath = [...path, value]
-      return {
-        ...group,
-        key: JSON.stringify(groupPath),
-        depth: path.length,
-        children: remainingFields.length ? buildResultGroups(group.records, remainingFields, groupPath) : [],
-      }
-    })
-    .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR', { sensitivity: 'base', numeric: true }))
-}
-
-const resultGroups = computed(() => controlView.value === 'grouped' && groupBy.value.length
-  ? buildResultGroups(filteredRecords.value, groupBy.value)
-  : [])
-
-const entryCount = computed(() => controlView.value === 'list' ? filteredRecords.value.length : resultGroups.value.length)
-const totalPages = computed(() => Math.max(1, Math.ceil(entryCount.value / pageSize.value)))
-const pageGroups = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value
-  const end = start + pageSize.value
-  return controlView.value === 'list'
-    ? [{ key: 'list', records: filteredRecords.value.slice(start, end), children: [] }]
-    : visibleGroups(resultGroups.value.slice(start, end))
 })
-const pageUnit = computed(() => controlView.value === 'list'
-  ? 'registros'
-  : groupOptions.find(option => option.id === groupBy.value[0])?.unit || 'grupos')
 
-function visibleGroups(groups) {
-  return groups.flatMap(group => expandedGroupKeys.value.has(group.key)
-    ? [group, ...visibleGroups(group.children)]
-    : [group])
+function summarizePending(records, byPerson) {
+  const groups = new Map()
+  for (const { person, rule } of records) {
+    const roleKey = normalize(person.role)
+    const key = byPerson ? person.id : roleKey
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        role: person.role || 'Sem cargo',
+        sector: sectorByRole.value.get(roleKey) || '—',
+        name: person.name,
+        people: new Set(),
+        count: 0,
+        equipment: new Map(),
+      })
+    }
+    const group = groups.get(key)
+    group.people.add(person.id)
+    group.count++
+    const epi = pendingEpiInfo.value.get(rule)
+    if (!group.equipment.has(epi.key)) group.equipment.set(epi.key, { ...epi, quantity: 0 })
+    group.equipment.get(epi.key).quantity += Number(rule.quantity || 1)
+  }
+  return [...groups.values()].map(group => {
+    const equipment = [...group.equipment.values()]
+    const labelCounts = new Map()
+    for (const { label, model } of equipment) {
+      const name = JSON.stringify([label, model])
+      labelCounts.set(name, (labelCounts.get(name) || 0) + 1)
+    }
+    return {
+      ...group,
+      equipment: equipment.map(epi => ({
+        ...epi,
+        showCa: labelCounts.get(JSON.stringify([epi.label, epi.model])) > 1,
+      })),
+    }
+  })
 }
 
-function toggleGroupDetails(key) {
-  const expanded = new Set(expandedGroupKeys.value)
-  if (expanded.has(key)) expanded.delete(key)
-  else expanded.add(key)
-  expandedGroupKeys.value = expanded
-}
+const displayedRows = computed(() => summaryView.value
+  ? summarizePending(pendingRecords.value, controlView.value === 'people')
+  : visibleRecords.value)
+const entryCount = computed(() => displayedRows.value.length)
+const totalPages = computed(() => Math.max(1, Math.ceil(entryCount.value / pageSize.value)))
+const pageRows = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return displayedRows.value.slice(start, start + pageSize.value)
+})
+const pageUnit = computed(() => ({ roles: 'cargos', people: 'pessoas', pending: 'pendências', list: 'registros' })[controlView.value])
 
-function exportControlCsv() {
-  if (!filteredRecords.value.length) return
-  const records = filteredRecords.value.map(record => ({ ...record, ...targetVariationRow(record.rule) }))
-  const url = URL.createObjectURL(new Blob([epiControlCsv(records)], { type: 'text/csv;charset=utf-8;' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `controle_epis_${new Date().toISOString().slice(0, 10)}.csv`
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+async function exportControlWorkbook() {
+  if (!visibleRecords.value.length || exportingWorkbook.value) return
+  const isList = controlView.value === 'list'
+  const rows = visibleRecords.value.map(record => ({ ...record, ...targetVariationRow(record.rule) }))
+  const pending = isList ? null : {
+    byRole: summarizePending(pendingRecords.value, false),
+    byPerson: summarizePending(pendingRecords.value, true),
+    details: rows.map(record => ({
+      ...record,
+      epi: pendingEpiInfo.value.get(record.rule),
+      status: statusConfig[record.status].label,
+      sector: sectorByRole.value.get(normalize(record.person.role)) || '',
+    })),
+  }
+  exportingWorkbook.value = true
+  try {
+    const { createEpiListWorkbook, createEpiPendingWorkbook } = await import('../../utils/epiControlWorkbook.js')
+    const workbook = isList ? createEpiListWorkbook(rows) : createEpiPendingWorkbook(pending)
+    const data = await workbook.xlsx.writeBuffer()
+    const url = URL.createObjectURL(new Blob([data], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${isList ? 'controle_epis' : 'epis_pendentes'}_${new Date().toISOString().slice(0, 10)}.xlsx`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch {
+    error('Não foi possível exportar a planilha de EPIs.')
+  } finally {
+    exportingWorkbook.value = false
+  }
 }
 
 function historyRowsForRecord(record) {
   if (!record) return []
   const target = targetFromRule(record.rule)
-  return matchingMovements(movementsForPerson.value(record.person), target)
+  return matchingMovements(movementsForPerson.value(record.person), target, true)
 }
 
 const selectedHistoryRows = computed(() => historyRowsForRecord(historyRecord.value))
@@ -468,33 +522,9 @@ watch([entryCount, pageSize], () => {
   if (currentPage.value > totalPages.value) currentPage.value = totalPages.value
 })
 
-watch([search, statusFilters, personStatusFilter, controlView, groupBy], () => {
+watch([search, statusFilters, personStatusFilter, controlView], () => {
   currentPage.value = 1
-  expandedGroupKeys.value = new Set()
 })
-
-function quickMovement(record) {
-  const exact = resolveQuickTarget(record.rule)
-  if (record.rule.allowedCas || record.rule.requiredAttributes) {
-    selectedRecordKeys.value = [recordKey(record)]
-    openBulkDelivery()
-    return
-  }
-  emit('quick-movement', {
-    type: 'saida',
-    itemId: exact?.item?.id,
-    variationId: exact?.variation?.id,
-    targetType: record.rule.targetType,
-    targetKey: record.rule.targetKey,
-    targetLabel: record.rule.targetLabel,
-    quantity: Number(record.rule.quantity || 1),
-    requestedBy: record.person.name,
-    requestedByPersonId: record.person.id,
-    destination: 'EPI',
-    returnTo: { tab: 'inventario', section: 'epis' },
-    nonce: `epi:${record.person.id}:${record.rule.id}:${Date.now()}`,
-  })
-}
 
 function recordKey(record) {
   return `${record.person.id}:${record.rule.id}`
@@ -502,13 +532,43 @@ function recordKey(record) {
 
 const selectedRecords = computed(() => {
   const keys = new Set(selectedRecordKeys.value)
+  return records.value.filter(record => keys.has(recordKey(record)) &&
+    (controlView.value === 'list' || requiresDelivery(record)))
+})
+
+const deliveryRecords = computed(() => {
+  const keys = new Set(deliveryRecordKeys.value)
   return records.value.filter(record => keys.has(recordKey(record)))
 })
 
-const allVisibleSelected = computed(() => {
-  const visible = filteredRecords.value
-  return visible.length > 0 && visible.every(record => selectedRecordKeys.value.includes(recordKey(record)))
+const bulkPickerRecord = computed(() => bulkOpen.value
+  ? deliveryRecords.value.find(record => recordKey(record) === bulkPickerKey.value)
+  : null)
+const bulkPickerRows = computed(() => {
+  const record = bulkPickerRecord.value
+  if (!record) return []
+  const tokens = searchTokens(bulkPickerSearch.value)
+  return targetRows(record.rule).filter(({ item, variation }) => {
+    if (!tokens.length) return true
+    const attributes = variationAttributeRows(item, variation).flatMap(({ key, value }) => [key, value])
+    return matchesSearchTokens([item.name, ...attributes, epiVariationCa(variation.values, variation.extras)].join(' '), tokens)
+  })
 })
+
+function openBulkPicker(record) {
+  bulkPickerSearch.value = ''
+  bulkPickerKey.value = recordKey(record)
+}
+
+function hasStockForRecord(variation, record) {
+  return variation.stockConfirmed === false || Number(variation.stock || 0) >= Number(record.rule.quantity || 1)
+}
+
+function chooseBulkVariation(variation) {
+  if (!bulkPickerRecord.value || !hasStockForRecord(variation, bulkPickerRecord.value)) return
+  bulkChoices.value[bulkPickerKey.value] = variation.id
+  bulkPickerKey.value = null
+}
 
 function toggleRecord(record) {
   const key = recordKey(record)
@@ -517,24 +577,22 @@ function toggleRecord(record) {
     : [...selectedRecordKeys.value, key]
 }
 
-function toggleVisibleRecords() {
-  const visibleKeys = filteredRecords.value.map(recordKey)
-  if (allVisibleSelected.value) {
-    selectedRecordKeys.value = selectedRecordKeys.value.filter(key => !visibleKeys.includes(key))
-    return
-  }
-  selectedRecordKeys.value = [...new Set([...selectedRecordKeys.value, ...visibleKeys])]
+function openBulkDelivery() {
+  openDelivery(selectedRecords.value)
 }
 
-function openBulkDelivery() {
-  if (!selectedRecords.value.length) return
+function openDelivery(recordsToDeliver) {
+  if (!recordsToDeliver.length) return
   const choices = { ...bulkChoices.value }
-  for (const record of selectedRecords.value) {
+  for (const record of recordsToDeliver) {
     const key = recordKey(record)
     const matches = targetRows(record.rule)
     if (!choices[key] && matches.length === 1) choices[key] = matches[0].variation.id
   }
   bulkChoices.value = choices
+  deliveryRecordKeys.value = recordsToDeliver.map(recordKey)
+  bulkPickerKey.value = null
+  bulkDeliveryDate.value = todayInputValue()
   bulkOpen.value = true
 }
 
@@ -544,9 +602,10 @@ function selectedRowForRecord(record) {
 }
 
 const bulkValidation = computed(() => {
-  if (!selectedRecords.value.length) return 'Selecione ao menos uma reposição.'
+  if (!deliveryRecords.value.length) return 'Selecione ao menos uma reposição.'
+  if (!bulkDeliveryDate.value || bulkDeliveryDate.value > todayInputValue()) return 'Informe uma data de retirada válida.'
   const requestedByVariation = new Map()
-  for (const record of selectedRecords.value) {
+  for (const record of deliveryRecords.value) {
     const row = selectedRowForRecord(record)
     if (!row) return `Escolha a variação para ${record.person.name}.`
     const qty = Number(record.rule.quantity || 1)
@@ -563,7 +622,7 @@ async function submitBulkDelivery() {
   if (bulkValidation.value || bulkSubmitting.value) return
   bulkSubmitting.value = true
   try {
-    const lines = selectedRecords.value.map(record => {
+    const lines = deliveryRecords.value.map(record => {
       const { variation, item } = selectedRowForRecord(record)
       return {
         type: 'saida',
@@ -584,14 +643,15 @@ async function submitBulkDelivery() {
         note: `Reposição automática: ${readableTargetLabel(record.rule)}`,
       }
     })
-    const created = await addMovementBatch('saida', lines, {}, `epi_${Date.now()}_${lines.length}`)
+    const created = await addMovementBatch('saida', lines, movementDateFields(bulkDeliveryDate.value), `epi_${Date.now()}_${lines.length}`)
     for (const movement of created) {
       const variation = variations.value.find(row => row.id === movement.variationId)
-      if (variation) { variation.stock = movement.stockAfter; variation.stockConfirmed = movement.stockConfirmed !== false }
+      if (variation) { variation.stock = movement.currentStock ?? movement.stockAfter; variation.stockConfirmed = movement.stockConfirmed !== false }
     }
     success(`${created.length} reposição(ões) de EPI registrada(s).`)
-    selectedRecordKeys.value = []
-    bulkChoices.value = {}
+    const completed = new Set(deliveryRecordKeys.value)
+    selectedRecordKeys.value = selectedRecordKeys.value.filter(key => !completed.has(key))
+    for (const key of completed) delete bulkChoices.value[key]
     bulkOpen.value = false
   } catch (cause) {
     error(cause.message || 'Não foi possível registrar as reposições.')
@@ -609,33 +669,23 @@ async function submitBulkDelivery() {
         <p class="ds-page-subtitle">Entregas, trocas e vencimentos por pessoa.</p>
       </div>
       <div class="epi-control-actions">
-        <AppButton variant="secondary" :disabled="!filteredRecords.length" title="Exportar todos os resultados da busca e dos filtros, incluindo outras páginas" @click="exportControlCsv">Exportar CSV</AppButton>
+        <AppButton v-if="summaryView" variant="secondary" aria-haspopup="dialog" :disabled="!entryCount" @click="totalsOpen = true">
+          Ver totais
+        </AppButton>
+        <AppButton variant="secondary" :disabled="!visibleRecords.length" :loading="exportingWorkbook" title="Exportar todos os resultados da busca e dos filtros, incluindo outras páginas" @click="exportControlWorkbook">Exportar Excel</AppButton>
         <AppButton variant="primary" @click="sheetOpen = true">Ficha de EPI</AppButton>
       </div>
     </header>
 
     <nav class="flex flex-wrap items-center gap-2" aria-label="Visualização do controle de EPIs">
-      <AppButton :variant="controlView === 'list' ? 'primary' : 'secondary'" size="sm" :aria-pressed="controlView === 'list'" @click="controlView = 'list'">Lista</AppButton>
-      <AppButton :variant="controlView === 'grouped' ? 'primary' : 'secondary'" size="sm" :aria-pressed="controlView === 'grouped'" @click="controlView = 'grouped'">Agrupado</AppButton>
-      <div v-if="controlView === 'grouped'" role="group" aria-label="Agrupar por" class="flex flex-wrap items-center gap-1.5 sm:ml-2">
-        <span class="mr-1 whitespace-nowrap text-xs text-gray-500 dark:text-gray-400">Agrupar por</span>
-        <button
-          v-for="option in groupOptions"
-          :key="option.id"
-          type="button"
-          class="inline-flex min-h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors"
-          :class="groupBy.includes(option.id)
-            ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'
-            : 'border-gray-300 text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800'"
-          :aria-pressed="groupBy.includes(option.id)"
-          @click="toggleGroupBy(option.id)"
-        >
-          <span v-if="groupBy.includes(option.id)" class="inline-grid h-4 w-4 place-items-center rounded-full bg-current/10 text-[10px] tabular-nums" :aria-label="`Nível ${groupBy.indexOf(option.id) + 1}`">
-            {{ groupBy.indexOf(option.id) + 1 }}
-          </span>
-          {{ option.label }}
-        </button>
-      </div>
+      <AppButton
+        v-for="view in controlViews"
+        :key="view.id"
+        :variant="controlView === view.id ? 'primary' : 'secondary'"
+        :aria-pressed="controlView === view.id"
+        size="sm"
+        @click="controlView = view.id"
+      >{{ view.label }}</AppButton>
     </nav>
 
     <div class="epi-control-panel overflow-hidden">
@@ -644,141 +694,190 @@ async function submitBulkDelivery() {
           <svg class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path stroke-linecap="round" d="m16 16 4 4" /></svg>
           <input v-model="search" type="search" class="ds-query-input" aria-label="Buscar pessoa, cargo, setor ou EPI" placeholder="Buscar pessoa, cargo, setor ou EPI..." />
         </div>
-        <label class="epi-control-person-filter">
-          <span>Pessoas</span>
-          <select v-model="personStatusFilter" class="ds-input" aria-label="Situação da pessoa">
-            <option v-for="tab in personStatusTabs" :key="tab.id" :value="tab.id">{{ tab.label }}</option>
-          </select>
-        </label>
-        <div v-if="canOperate" class="epi-control-selection">
-          <AppButton variant="ghost" size="sm"
-            :disabled="!filteredRecords.length"
-            :aria-pressed="allVisibleSelected" @click="toggleVisibleRecords">
-            {{ allVisibleSelected ? 'Limpar seleção' : 'Selecionar EPIs dos resultados' }}
+        <template v-if="controlView === 'list'">
+          <AppButton
+            class="epi-status-trigger"
+            variant="secondary"
+            popovertarget="epi-status-options"
+            aria-label="Filtrar por situação do EPI"
+          >
+            <span>Situação<span class="ds-muted"> · {{ selectedStatusLabel }}</span></span>
+            <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6" />
+            </svg>
           </AppButton>
-          <AppButton v-if="selectedRecords.length" variant="primary" size="sm" @click="openBulkDelivery">
+          <div id="epi-status-options" popover="auto" class="epi-status-options" role="group" aria-label="Situação do EPI">
+            <label v-for="option in statusOptions" :key="option.id" class="epi-status-option">
+              <input
+                type="checkbox"
+                :checked="statusFilterActive(option.id)"
+                :aria-label="option.label"
+                @change="toggleStatusFilter(option.id, $event.target)"
+              />
+              <span>{{ option.label }}</span>
+              <small>{{ option.count }}</small>
+            </label>
+          </div>
+        </template>
+        <div class="epi-control-tools">
+          <AppButton v-if="canOperate && !summaryView && selectedRecords.length" variant="primary" size="sm" @click="openBulkDelivery">
             Registrar reposições ({{ selectedRecords.length }})
           </AppButton>
+          <select v-model="personStatusFilter" class="ds-input epi-control-person-filter" aria-label="Situação da pessoa">
+            <option v-for="tab in personStatusTabs" :key="tab.id" :value="tab.id">{{ tab.label }}</option>
+          </select>
         </div>
-      </div>
-      <div class="epi-control-status" role="group" aria-label="Situação do EPI">
-        <button v-for="tab in filterTabs" :key="tab.id" type="button"
-          :aria-pressed="statusFilterActive(tab.id)" @click="toggleStatusFilter(tab.id)">
-          {{ tab.label }} <span>{{ tab.count }}</span>
-        </button>
       </div>
       <div class="divide-y divide-gray-100 dark:divide-gray-800">
         <p v-if="!entryCount" class="px-4 py-10 text-center text-sm text-gray-500 dark:text-gray-400">
-          {{ controlView === 'grouped' && !groupBy.length
-            ? 'Escolha os níveis na ordem em que quer abrir os grupos.'
-            : 'Nenhum EPI encontrado para os filtros selecionados.' }}
+          {{ controlView === 'list' ? 'Nenhum EPI encontrado para os filtros selecionados.' : 'Nenhum EPI pendente para os filtros selecionados.' }}
         </p>
-        <div v-for="group in pageGroups" v-show="entryCount" :key="group.key">
-          <button
-            v-if="controlView === 'grouped'"
-            type="button"
-            class="flex w-full items-center gap-3 px-4 py-3 text-left text-sm hover:bg-gray-50 dark:hover:bg-gray-800/40"
-            :style="{ paddingInlineStart: `${1 + group.depth * 1.25}rem` }"
-            :aria-expanded="expandedGroupKeys.has(group.key)"
-            @click="toggleGroupDetails(group.key)"
-          >
-            <span class="min-w-0 flex-1 font-semibold text-gray-900 dark:text-gray-100">{{ group.label }}</span>
-            <span class="shrink-0 text-xs text-gray-500 dark:text-gray-400">{{ group.records.length }} {{ group.records.length === 1 ? 'registro' : 'registros' }}</span>
-            <svg aria-hidden="true" class="h-4 w-4 shrink-0 text-gray-500 transition-transform" :class="{ 'rotate-180': expandedGroupKeys.has(group.key) }" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6" />
-            </svg>
-          </button>
-          <div v-if="!group.children.length && (controlView === 'list' || expandedGroupKeys.has(group.key))" :class="controlView === 'grouped' ? 'border-t border-gray-200 dark:border-gray-800' : ''">
-            <div class="overflow-x-auto">
-            <table class="w-full min-w-[700px] text-sm" :aria-label="group.label ? `EPIs · ${group.label}` : 'Lista de EPIs'">
-              <thead>
-                <tr class="border-b border-gray-200 bg-gray-50 text-xs uppercase tracking-wider text-gray-500 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-400">
-                  <th v-if="showPersonColumn" class="px-3 py-2 text-left font-semibold">Pessoa</th>
-                  <th class="px-3 py-2 text-left font-semibold">EPI e periodicidade</th>
-                  <th class="px-3 py-2 text-left font-semibold">Motivo de uso</th>
-                  <th class="px-3 py-2 text-left font-semibold">Situação</th>
-                  <th class="w-px whitespace-nowrap px-3 py-2 text-center font-semibold">Ações</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
-                <tr
-                  v-for="record in group.records"
-                  :key="recordKey(record)"
-                  class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40"
-                  :class="selectedRecordKeys.includes(recordKey(record)) ? 'bg-primary-50/50 dark:bg-primary-900/10' : ''"
-                >
-                  <td v-if="showPersonColumn" class="px-3 py-2">
-                    <p class="font-semibold text-gray-900 dark:text-gray-100">{{ record.person.name }}</p>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                      {{ record.person.role || '-' }}
-                      <span v-if="record.person.status !== 'ativo'"> · {{ personStatusLabel(record.person.status) }}</span>
-                    </p>
-                  </td>
-                  <td class="px-3 py-2">
-                    <template v-if="targetVariationRow(record.rule)">
-                      <p class="font-medium text-gray-900 dark:text-gray-100">{{ targetVariationRow(record.rule).item.name }}</p>
-                      <AttributeBadges class="mt-1" :item="targetVariationRow(record.rule).item" :variation="targetVariationRow(record.rule).variation" compact />
-                    </template>
-                    <p v-else class="font-medium text-gray-900 dark:text-gray-100">{{ readableTargetLabel(record.rule) }}</p>
-                    <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                      {{ targetTypeLabels[record.rule.targetType] }}<template v-if="record.period"> · troca a cada {{ record.period.days }} dias</template>
-                    </p>
-                  </td>
-                  <td class="px-3 py-2">
-                    <p class="max-w-xs whitespace-pre-line text-sm text-gray-700 dark:text-gray-300">{{ record.rule.usageReason || 'Não informado' }}</p>
-                  </td>
-                  <td class="px-3 py-2">
-                    <span class="rounded-full px-2 py-1 text-xs font-semibold" :class="statusConfig[record.status].pill">
-                      {{ statusConfig[record.status].label }}
-                    </span>
-                    <p class="mt-1.5 text-xs text-gray-600 dark:text-gray-300">
-                      Última saída: <strong>{{ formatDate(record.movement?.date) }}</strong>
-                      <template v-if="record.dueDate"> · vence: <strong>{{ formatDate(record.dueDate) }}</strong></template>
-                    </p>
-                  </td>
-                  <td class="px-3 py-2 text-right">
-                    <div class="flex flex-nowrap justify-end gap-1.5 whitespace-nowrap">
+        <div v-else-if="summaryView" class="overflow-x-auto">
+          <table class="epi-summary-table w-full table-fixed text-sm" :aria-label="controlView === 'roles' ? 'Resumo por cargo' : 'Pessoas por cargo'">
+            <colgroup>
+              <col class="epi-summary-role">
+              <col class="epi-summary-sector">
+              <col :class="controlView === 'roles' ? 'epi-summary-count' : 'epi-summary-person'">
+              <col class="epi-summary-count">
+              <col>
+            </colgroup>
+            <thead>
+              <tr class="border-b border-gray-200 bg-gray-50 text-xs uppercase tracking-wider text-gray-500 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-400">
+                <th scope="col" class="px-3 py-2 text-left font-semibold">Cargo</th>
+                <th scope="col" class="px-3 py-2 text-left font-semibold">Setor</th>
+                <th scope="col" class="px-3 py-2 font-semibold" :class="controlView === 'roles' ? 'text-center' : 'text-left'">{{ controlView === 'roles' ? 'Pessoas' : 'Pessoa' }}</th>
+                <th scope="col" class="px-3 py-2 text-center font-semibold">Pendências</th>
+                <th scope="col" class="px-3 py-2 text-left font-semibold">EPIs e quantidades</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+              <tr v-for="row in pageRows" :key="row.key" class="align-top">
+                <th scope="row" class="px-3 py-2 text-left font-medium">{{ row.role }}</th>
+                <td class="px-3 py-2 ds-muted">{{ row.sector }}</td>
+                <td class="px-3 py-2" :class="controlView === 'roles' ? 'text-center tabular-nums' : 'font-medium'">
+                  {{ controlView === 'roles' ? row.people.size : row.name }}
+                </td>
+                <td class="px-3 py-2 text-center font-semibold tabular-nums">{{ row.count }}</td>
+                <td class="px-3 py-2">
+                  <ul class="epi-summary-items">
+                    <li v-for="epi in row.equipment" :key="epi.key" class="flex min-w-0 items-baseline gap-2">
+                      <span class="epi-summary-quantity">{{ epi.quantity }} {{ epi.unit }}</span>
+                      <span class="min-w-0">
+                        {{ epi.label }}
+                        <span v-if="epi.model || (epi.showCa && epi.cas)" class="block text-xs ds-muted">
+                          {{ [epi.model, epi.showCa && epi.cas ? (epi.cas === 'Sem CA' ? epi.cas : `CA ${epi.cas}`) : ''].filter(Boolean).join(' · ') }}
+                        </span>
+                      </span>
+                    </li>
+                  </ul>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full min-w-[700px] text-sm" :aria-label="detailedPendingView ? 'Pendências detalhadas' : 'Lista de EPIs'">
+            <thead>
+              <tr class="border-b border-gray-200 bg-gray-50 text-xs uppercase tracking-wider text-gray-500 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-400">
+                <th class="px-3 py-2 text-left font-semibold">Pessoa</th>
+                <th class="px-3 py-2 text-left font-semibold">EPI e periodicidade</th>
+                <template v-if="detailedPendingView">
+                  <th class="px-3 py-2 text-left font-semibold">Quantidade</th>
+                  <th class="px-3 py-2 text-left font-semibold">CA cadastrado</th>
+                  <th class="px-3 py-2 text-left font-semibold">Observação</th>
+                </template>
+                <th v-else class="px-3 py-2 text-left font-semibold">Motivo de uso</th>
+                <th class="px-3 py-2 text-left font-semibold">Situação</th>
+                <th class="w-px whitespace-nowrap px-3 py-2 text-center font-semibold">Ações</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-100 dark:divide-gray-800">
+              <tr
+                v-for="record in pageRows"
+                :key="recordKey(record)"
+                class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40"
+                :class="selectedRecordKeys.includes(recordKey(record)) ? 'bg-primary-50/50 dark:bg-primary-900/10' : ''"
+              >
+                <td class="px-3 py-2">
+                  <p class="font-semibold text-gray-900 dark:text-gray-100">{{ record.person.name }}</p>
+                  <p class="text-xs text-gray-500 dark:text-gray-400">
+                    {{ record.person.role || '-' }}
+                    <template v-if="detailedPendingView && sectorByRole.get(normalize(record.person.role))"> · {{ sectorByRole.get(normalize(record.person.role)) }}</template>
+                    <span v-if="record.person.status !== 'ativo'"> · {{ personStatusLabel(record.person.status) }}</span>
+                  </p>
+                </td>
+                <td class="px-3 py-2">
+                  <template v-if="targetVariationRow(record.rule)">
+                    <p class="font-medium text-gray-900 dark:text-gray-100">{{ targetVariationRow(record.rule).item.name }}</p>
+                    <AttributeBadges class="mt-1" :item="targetVariationRow(record.rule).item" :variation="targetVariationRow(record.rule).variation" compact />
+                  </template>
+                  <p v-else class="font-medium text-gray-900 dark:text-gray-100">{{ readableTargetLabel(record.rule) }}</p>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ targetTypeLabels[record.rule.targetType] }}<template v-if="record.period"> · troca a cada {{ record.period.days }} dias</template>
+                  </p>
+                </td>
+                <template v-if="detailedPendingView">
+                  <td class="whitespace-nowrap px-3 py-2 tabular-nums">{{ record.rule.quantity || 1 }} {{ pendingEpiInfo.get(record.rule).unit }}</td>
+                  <td class="px-3 py-2">{{ pendingEpiInfo.get(record.rule).cas || '—' }}</td>
+                  <td class="px-3 py-2 whitespace-pre-line">{{ record.rule.observation || '—' }}</td>
+                </template>
+                <td v-else class="px-3 py-2">
+                  <p class="max-w-xs whitespace-pre-line text-sm text-gray-700 dark:text-gray-300">{{ record.rule.usageReason || 'Não informado' }}</p>
+                </td>
+                <td class="px-3 py-2">
+                  <span class="rounded-full px-2 py-1 text-xs font-semibold" :class="statusConfig[record.status].pill">
+                    {{ statusConfig[record.status].label }}
+                  </span>
+                  <p v-if="detailedPendingView && record.dueDate" class="mt-1.5 whitespace-nowrap text-xs text-gray-600 dark:text-gray-300">
+                    {{ record.status === 'Vencido' ? 'Venceu em' : 'Vence em' }} <strong>{{ formatDate(record.dueDate) }}</strong>
+                  </p>
+                  <p v-else-if="!detailedPendingView" class="mt-1.5 text-xs text-gray-600 dark:text-gray-300">
+                    Última saída: <strong>{{ formatDate(record.movement?.date) }}</strong>
+                    <template v-if="record.dueDate"> · vence: <strong>{{ formatDate(record.dueDate) }}</strong></template>
+                    <span v-if="record.usedAlternative" class="mt-0.5 block">{{ record.movement.itemName }}</span>
+                  </p>
+                </td>
+                <td class="px-3 py-2 text-right">
+                  <div class="flex flex-nowrap justify-end gap-1.5 whitespace-nowrap">
 
-                      <button type="button" class="inline-flex h-9 items-center rounded-md border border-gray-200 px-2.5 text-xs font-semibold text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800 cursor-pointer" aria-haspopup="dialog" @click="compatibleRecord = record">Itens compatíveis</button>
-                      <button
-                        type="button"
-                        class="inline-flex h-9 items-center rounded-md border border-gray-200 px-2.5 text-xs font-semibold text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800 cursor-pointer"
-                        @click="openHistory(record)"
-                      >
-                        Histórico
-                      </button>
-                      <button
-                        v-if="canOperate"
-                        type="button"
-                        class="inline-flex h-9 items-center rounded-md bg-primary-600 px-2.5 text-xs font-semibold text-[var(--ds-primary-text)] transition-colors hover:bg-primary-700 cursor-pointer"
-                        @click="quickMovement(record)"
-                      >
-                        Registrar saida
-                      </button>
-                      <button
-                        v-if="canOperate"
-                        type="button"
-                        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border text-xs font-semibold transition-colors"
-                        :class="selectedRecordKeys.includes(recordKey(record))
-                          ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'
-                          : 'border-gray-200 text-gray-600 hover:border-primary-400 hover:text-primary-700 dark:border-gray-700 dark:text-gray-300 dark:hover:text-primary-300'"
-                        :aria-pressed="selectedRecordKeys.includes(recordKey(record))"
-                        :aria-label="`${selectedRecordKeys.includes(recordKey(record)) ? 'Desmarcar' : 'Selecionar'} reposição de ${readableTargetLabel(record.rule)} para ${record.person.name}`"
-                        :title="selectedRecordKeys.includes(recordKey(record)) ? 'Desmarcar reposição' : 'Selecionar reposição'"
-                        @click="toggleRecord(record)"
-                      >
-                        <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
-                          <circle cx="12" cy="12" r="9" />
-                          <path v-if="selectedRecordKeys.includes(recordKey(record))" stroke-linecap="round" stroke-linejoin="round" d="m8.5 12 2.25 2.25L15.5 9.5" />
-                        </svg>
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            </div>
-          </div>
+                    <button type="button" class="inline-flex h-9 items-center rounded-md border border-gray-200 px-2.5 text-xs font-semibold text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800 cursor-pointer" aria-haspopup="dialog" @click="compatibleRecord = record">Itens compatíveis</button>
+                    <button
+                      type="button"
+                      class="inline-flex h-9 items-center rounded-md border border-gray-200 px-2.5 text-xs font-semibold text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800 cursor-pointer"
+                      @click="openHistory(record)"
+                    >
+                      Histórico
+                    </button>
+                    <button
+                      v-if="canOperate"
+                      type="button"
+                      class="inline-flex h-9 items-center rounded-md bg-primary-600 px-2.5 text-xs font-semibold text-[var(--ds-primary-text)] transition-colors hover:bg-primary-700 cursor-pointer"
+                      @click="openDelivery([record])"
+                    >
+                      Registrar saida
+                    </button>
+                    <button
+                      v-if="canOperate"
+                      type="button"
+                      class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border text-xs font-semibold transition-colors"
+                      :class="selectedRecordKeys.includes(recordKey(record))
+                        ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-200'
+                        : 'border-gray-200 text-gray-600 hover:border-primary-400 hover:text-primary-700 dark:border-gray-700 dark:text-gray-300 dark:hover:text-primary-300'"
+                      :aria-pressed="selectedRecordKeys.includes(recordKey(record))"
+                      :aria-label="`${selectedRecordKeys.includes(recordKey(record)) ? 'Desmarcar' : 'Selecionar'} reposição de ${readableTargetLabel(record.rule)} para ${record.person.name}`"
+                      :title="selectedRecordKeys.includes(recordKey(record)) ? 'Desmarcar reposição' : 'Selecionar reposição'"
+                      @click="toggleRecord(record)"
+                    >
+                      <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path v-if="selectedRecordKeys.includes(recordKey(record))" stroke-linecap="round" stroke-linejoin="round" d="m8.5 12 2.25 2.25L15.5 9.5" />
+                      </svg>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
         <div v-if="entryCount" class="flex items-center justify-between border-t border-gray-200 bg-gray-50/70 px-4 py-3 text-xs text-gray-500 dark:border-gray-700 dark:bg-gray-800/40 dark:text-gray-400">
@@ -801,6 +900,37 @@ async function submitBulkDelivery() {
         </div>
       </div>
     </div>
+
+    <AppDialog v-if="totalsOpen" visible aria-label="Total para troca" @close="totalsOpen = false">
+      <section class="ds-panel flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden">
+        <header class="flex items-start justify-between gap-4 border-b border-[var(--ds-border)] px-5 py-4">
+          <div>
+            <h2 class="text-lg font-semibold">Total para troca</h2>
+            <p class="mt-1 text-sm ds-muted">
+              {{ pendingTotals.people }} {{ pendingTotals.people === 1 ? 'pessoa' : 'pessoas' }} ·
+              {{ pendingTotals.count }} {{ pendingTotals.count === 1 ? 'pendência' : 'pendências' }}
+            </p>
+          </div>
+          <AppButton variant="ghost" size="icon" aria-label="Fechar totais" @click="totalsOpen = false">×</AppButton>
+        </header>
+        <div class="min-h-0 overflow-y-auto px-5 pb-3">
+          <table class="w-full text-sm" aria-label="Quantidade total por EPI">
+            <thead>
+              <tr class="border-b border-[var(--ds-border)] text-xs ds-muted">
+                <th scope="col" class="py-2 pr-4 text-left font-medium">EPI</th>
+                <th scope="col" class="py-2 text-right font-medium">Quantidade</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--ds-border-subtle)]">
+              <tr v-for="epi in pendingTotals.equipment" :key="epi.key">
+                <th scope="row" class="py-2 pr-4 text-left font-normal">{{ epi.label }}</th>
+                <td class="whitespace-nowrap py-2 text-right font-semibold tabular-nums">{{ epi.quantity }} {{ epi.unit }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </AppDialog>
 
     <AppDialog v-if="compatibleRecord" visible aria-label="Itens compatíveis com o EPI" @close="compatibleRecord = null">
       <section class="ds-panel flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden">
@@ -828,8 +958,9 @@ async function submitBulkDelivery() {
       <section class="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-900">
         <header class="flex flex-wrap items-start justify-between gap-3 border-b border-gray-200 p-4 dark:border-gray-700">
           <div>
-            <p class="text-xs font-semibold uppercase tracking-wider text-primary-600 dark:text-primary-300">Entrega em lote</p>
-            <h3 class="mt-1 text-lg font-semibold text-gray-900 dark:text-gray-100">Registrar {{ selectedRecords.length }} reposições</h3>
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
+              {{ deliveryRecords.length === 1 ? 'Registrar saída de EPI' : `Registrar ${deliveryRecords.length} reposições` }}
+            </h3>
             <p class="mt-0.5 text-sm text-gray-500 dark:text-gray-400">
               Confirme a variação entregue para cada pessoa. O estoque só será alterado depois da confirmação.
             </p>
@@ -845,8 +976,12 @@ async function submitBulkDelivery() {
         </header>
 
         <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          <label class="block max-w-48">
+            <span class="ds-label">Data da retirada</span>
+            <input v-model="bulkDeliveryDate" :max="todayInputValue()" type="date" class="ds-input w-full" :disabled="bulkSubmitting" required />
+          </label>
           <article
-            v-for="record in selectedRecords"
+            v-for="record in deliveryRecords"
             :key="recordKey(record)"
             class="grid gap-3 rounded-xl border border-gray-200 p-4 dark:border-gray-700 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,1.4fr)_auto] lg:items-center"
           >
@@ -862,22 +997,19 @@ async function submitBulkDelivery() {
               </p>
             </div>
 
-            <label class="block">
-              <span class="mb-1 block text-xs font-semibold text-gray-600 dark:text-gray-300">Variação entregue</span>
-              <select
-                v-model="bulkChoices[recordKey(record)]"
-                class="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 focus:border-primary-500 focus:outline-none dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
-              >
-                <option value="">Escolha uma variação</option>
-                <option
-                  v-for="row in targetRows(record.rule)"
-                  :key="row.variation.id"
-                  :value="row.variation.id"
-                >
-                  {{ variationLabel(row.variation, row.item) }} — estoque {{ row.variation.stock }} {{ row.item.unit }}
-                </option>
-              </select>
-            </label>
+            <div class="min-w-0">
+              <p class="mb-1 text-xs font-semibold text-gray-600 dark:text-gray-300">Variação entregue</p>
+              <button type="button" aria-haspopup="dialog"
+                :aria-label="`Escolher variação para ${record.person.name} · ${readableTargetLabel(record.rule)}`"
+                class="flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-gray-300 px-3 py-2 text-left text-sm hover:border-primary-500 dark:border-gray-600 dark:bg-gray-800 dark:hover:border-primary-400"
+                :disabled="bulkSubmitting" @click="openBulkPicker(record)">
+                <span class="min-w-0 font-medium">{{ selectedRowForRecord(record)?.item.name || 'Escolher variação' }}</span>
+                <span v-if="selectedRowForRecord(record)" class="shrink-0 text-xs font-semibold text-primary-700 dark:text-primary-300">Trocar</span>
+                <span v-else aria-hidden="true" class="shrink-0 text-gray-500">›</span>
+              </button>
+              <AttributeBadges v-if="selectedRowForRecord(record)" class="mt-1.5"
+                :item="selectedRowForRecord(record).item" :variation="selectedRowForRecord(record).variation" compact />
+            </div>
 
             <div class="rounded-lg bg-gray-50 px-3 py-2 text-center dark:bg-gray-800/70">
               <p class="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Quantidade</p>
@@ -902,6 +1034,45 @@ async function submitBulkDelivery() {
             </AppButton>
           </div>
         </footer>
+      </section>
+    </AppDialog>
+
+    <AppDialog v-if="bulkPickerRecord" visible aria-label="Escolher variação entregue" @close="bulkPickerKey = null">
+      <section class="ds-panel flex max-h-[82dvh] w-full max-w-2xl flex-col overflow-hidden">
+        <header class="flex items-start justify-between gap-3 border-b border-gray-200 p-4 dark:border-gray-700">
+          <div class="min-w-0">
+            <h3 class="text-lg font-semibold">Escolher variação</h3>
+            <p class="text-sm text-gray-500 dark:text-gray-400">{{ bulkPickerRecord.person.name }} · {{ readableTargetLabel(bulkPickerRecord.rule) }}</p>
+          </div>
+          <AppButton variant="ghost" @click="bulkPickerKey = null">Fechar</AppButton>
+        </header>
+        <div class="border-b border-gray-200 px-4 py-3 dark:border-gray-700">
+          <input v-model="bulkPickerSearch" type="search" class="ds-input w-full" aria-label="Buscar variação"
+            placeholder="Buscar por CA, marca, tamanho ou modelo…" autofocus />
+        </div>
+        <div class="min-h-0 overflow-y-auto px-4">
+          <article v-for="{ item, variation } in bulkPickerRows" :key="variation.id"
+            class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 border-b border-gray-200 py-3 last:border-b-0 dark:border-gray-700 sm:grid-cols-[minmax(0,1fr)_6rem_auto]">
+            <div class="min-w-0">
+              <p class="text-sm font-semibold">{{ item.name }}</p>
+              <AttributeBadges class="mt-1" :item="item" :variation="variation" compact />
+            </div>
+            <div class="text-right text-xs leading-relaxed">
+              <p class="text-gray-500 dark:text-gray-400">Estoque</p>
+              <p class="font-semibold tabular-nums" :class="{ 'text-red-700 dark:text-red-300': !hasStockForRecord(variation, bulkPickerRecord) }">
+                {{ variation.stockConfirmed === false ? 'A confirmar' : `${variation.stock} ${item.unit}` }}
+              </p>
+            </div>
+            <AppButton variant="secondary" class="col-span-2 justify-self-end sm:col-span-1" size="sm"
+              :disabled="!hasStockForRecord(variation, bulkPickerRecord)"
+              :aria-pressed="bulkChoices[bulkPickerKey] === variation.id" @click="chooseBulkVariation(variation)">
+              {{ bulkChoices[bulkPickerKey] === variation.id ? 'Selecionada' : 'Selecionar' }}
+            </AppButton>
+          </article>
+          <p v-if="!bulkPickerRows.length" class="py-8 text-center text-sm text-gray-500 dark:text-gray-400">
+            Nenhuma variação encontrada.
+          </p>
+        </div>
       </section>
     </AppDialog>
 
@@ -1006,26 +1177,73 @@ async function submitBulkDelivery() {
 
 <style scoped>
 .epi-control-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
-.epi-control-actions, .epi-control-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.epi-summary-table { min-width: 50rem; }
+.epi-summary-role { width: 14rem; }
+.epi-summary-sector { width: 8rem; }
+.epi-summary-person { width: 14rem; }
+.epi-summary-count { width: 6.5rem; }
+.epi-summary-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
+  gap: 0.4rem 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.epi-summary-quantity {
+  min-width: 3.2rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+.epi-control-actions, .epi-control-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .epi-control-panel { border: 1px solid var(--ds-border); border-radius: var(--ds-radius-card); background: var(--ds-panel); }
-.epi-control-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px 16px 12px; }
-.epi-control-search { flex: 1 1 300px; min-width: 0; margin: 0; color: var(--ds-text-muted); }
-.epi-control-person-filter { display: flex; align-items: center; gap: 8px; color: var(--ds-text-muted); font-size: 13px; }
-.epi-control-person-filter select { width: 150px; min-height: 40px; }
-.epi-control-status { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 14px; border-bottom: 1px solid var(--ds-border-subtle); }
-.epi-control-status button { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--ds-border); border-radius: 6px; color: var(--ds-text-soft); font-size: 13px; font-weight: 600; cursor: pointer; }
-.epi-control-status button span { font-size: 12px; font-variant-numeric: tabular-nums; opacity: .8; }
-.epi-control-status button:hover { background: var(--ds-surface-hover); }
-.epi-control-status button[aria-pressed="true"] { border-color: var(--ds-brand); background: var(--ds-brand); color: var(--ds-primary-text); }
-.epi-control-status button:focus-visible { outline: 2px solid var(--ds-active-text); outline-offset: 2px; }
+.epi-control-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--ds-border-subtle); }
+.epi-control-search { flex: 1 1 20rem; max-width: 31rem; min-width: 0; margin: 0; color: var(--ds-text-muted); }
+.epi-control-tools { justify-content: flex-end; max-width: 100%; margin-inline-start: auto; }
+.epi-control-person-filter { width: 150px; min-height: 40px; }
+.epi-status-trigger { anchor-name: --epi-status-trigger; min-height: 40px; }
+.epi-status-options {
+  position: fixed;
+  inset: auto;
+  position-anchor: --epi-status-trigger;
+  position-area: bottom span-right;
+  position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
+  width: min(17rem, calc(100vw - 24px));
+  max-height: min(23rem, calc(100dvh - 24px));
+  margin: 6px 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--ds-border);
+  border-radius: 8px;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow-pop);
+}
+.epi-status-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.epi-status-option:hover, .epi-status-option:focus-within { background: var(--ds-surface-hover); }
+.epi-status-option input { accent-color: var(--ds-active-text); }
+.epi-status-option span { flex: 1; }
+.epi-status-option small { color: var(--ds-text-subtle); font-variant-numeric: tabular-nums; }
 @media (max-width: 640px) {
   .epi-control-actions { width: 100%; }
   .epi-control-actions > * { flex: 1; }
   .epi-control-toolbar { gap: 10px; padding: 12px; }
-  .epi-control-search { flex-basis: 100%; }
-  .epi-control-person-filter { flex: 1; }
-  .epi-control-person-filter select { flex: 1; width: auto; }
-  .epi-control-selection { flex-basis: 100%; }
-  .epi-control-status { padding: 0 12px 12px; }
+  .epi-control-search { flex-basis: 100%; max-width: none; }
 }
 </style>

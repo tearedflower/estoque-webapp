@@ -1690,7 +1690,6 @@ function exportCSV() {
     <EpiControlTab
       v-else-if="inventorySection === 'epis'"
       :can-operate="Boolean(canOperate?.value ?? canOperate)"
-      @quick-movement="payload => emit('quick-movement', payload)"
     />
 
     <FechamentosView v-else />

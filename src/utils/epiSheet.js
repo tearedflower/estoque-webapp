@@ -43,12 +43,43 @@ export function createEpiMovementLookup(movements) {
   }
 }
 
+export function epiQuantityKey({ label, unit }) {
+  return JSON.stringify([normalizeSearchText(label), normalizeSearchText(unit)])
+}
+
 export function epiVariationCa(values, extras) {
   return attributeValue({ ...extras, ...values }, CA_KEYS).trim().replace(/[.\s]/g, '')
 }
 
 export function matchesAllowedCa(target, values, extras) {
   return !Array.isArray(target?.allowedCas) || target.allowedCas.includes(epiVariationCa(values, extras))
+}
+
+export function isEpiCatalogItem(item) {
+  return item?.active !== false && ['epi', 'epis'].includes(normalizeSearchText(item?.group))
+}
+
+export function canUseEpiAlternative(primary, item, variation) {
+  return isEpiCatalogItem(primary) && isEpiCatalogItem(item) &&
+    primary.id !== item.id && Boolean(primary.unit) && primary.unit === item.unit &&
+    Boolean(variation) && variation.active !== false && /^\d{1,12}$/.test(epiVariationCa(variation.values, variation.extras))
+}
+
+export function matchesEpiAlternative(alternative, variationId, itemId, values, extras) {
+  return Boolean(alternative && alternative.variationId === variationId &&
+    alternative.itemId === itemId && alternative.ca === epiVariationCa(values, extras))
+}
+
+export function matchesHistoricalEpiDelivery(alternative, movement) {
+  if (!alternative || movement?.type !== 'saida') return false
+  return Date.parse(movement.date) < Date.parse(alternative.before) &&
+    matchesEpiAlternative(alternative, movement.variationId, movement.itemId, movement.variationValues, movement.variationExtras)
+}
+
+export function findEpiAlternativePeriod(alternative, periods) {
+  if (!alternative) return null
+  return periods.find(period => period.active && period.targetType === 'variacao' && period.targetKey === alternative.variationId) ??
+    periods.find(period => period.active && period.targetType === 'item' && period.targetKey === alternative.itemId) ?? null
 }
 
 export function matchesRequiredEpiAttributes(target, values, extras) {
@@ -59,6 +90,7 @@ export function matchesRequiredEpiAttributes(target, values, extras) {
 
 export function targetMatchesCatalogRow(target, item, variation) {
   if (!target || !item || !variation) return false
+  if (matchesEpiAlternative(target.alternative, variation.id, item.id, variation.values, variation.extras)) return true
   if (!matchesAllowedCa(target, variation.values, variation.extras)) return false
   if (!matchesRequiredEpiAttributes(target, variation.values, variation.extras)) return false
   if (target.targetType === 'grupo') return item.group === target.targetKey
@@ -91,6 +123,7 @@ export function buildEpiKitRows(rules, items, variations) {
       targetType: rule.targetType,
       targetKey: rule.targetKey,
       targetLabel: rule.targetLabel,
+      ...(rule.alternative ? { alternative: rule.alternative } : {}),
       ...(rule.allowedCas ? { allowedCas: rule.allowedCas } : {}),
       ...(rule.requiredAttributes ? { requiredAttributes: rule.requiredAttributes } : {}),
       quantity: Number(rule.quantity || 1),
@@ -126,7 +159,7 @@ export function buildEpiSheetRows(movements, person) {
       return buildCatalogEpiSheetRow(
         { id: movement.itemId, name: movement.itemName },
         { id: movement.variationId, values: movement.variationValues, extras: movement.variationExtras },
-        { id: movement.id, quantity: movement.qty, date: movement.date, observation: movement.note },
+        { id: movement.id, quantity: movement.qty, date: movement.date },
       )
     })
 }
