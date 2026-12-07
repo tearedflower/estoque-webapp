@@ -24,7 +24,7 @@ import AppDialog from '../components/ui/AppDialog.vue'
 import AppModal from '../components/ui/AppModal.vue'
 import SectionTabs from '../components/ui/SectionTabs.vue'
 import { normalizeSearchText as normalizeText } from '../utils/globalSearch.js'
-import { formatRecentDateTime } from '../utils/recentDateTime.js'
+import { formatRecentDateTime, movementDateFields, todayInputValue } from '../utils/recentDateTime.js'
 import { buildMovementRows, filterMovementRows } from '../utils/movementPicker.js'
 import { movementHistoryCsv } from '../utils/movementHistoryCsv.js'
 
@@ -138,6 +138,7 @@ const qtyInputEl = ref(null)
 const destSearchInputEl = ref(null)
 const supplierListEl = ref(null)
 
+const exitDate = ref(todayInputValue())
 const form = ref({
   qty: '',
   supplier: '',
@@ -194,6 +195,7 @@ const quickExitDestinationId = ref('')
 const quickExitDestinationName = ref('')
 const quickExitDestinationOther = ref(false)
 const quickExitNote = ref('')
+const quickExitDate = ref(todayInputValue())
 const quickExitQueue = ref([])
 const quickExitPending = ref(false)
 const quickExitAttempted = ref(false)
@@ -205,6 +207,7 @@ function resetFlow() {
   selectedItem.value = null
   selectedVariation.value = null
   form.value = { qty: '', supplier: '', unitCost: '', requestedBy: '', requestedByPersonId: '', destination: '', docRef: '', note: '' }
+  exitDate.value = todayInputValue()
   personSelectVal.value = ''
   destSelectVal.value = ''
   movementDestinationId.value = ''
@@ -357,7 +360,14 @@ watch(() => props.initialSubTab, tab => {
 
 watch(
   [() => props.prefillMovement, () => items.value.length, () => variations.value.length, () => activeDestinations.value.length],
-  ([prefill]) => applyMovementPrefill(prefill),
+  ([prefill], [previous] = []) => {
+    if (!prefill && previous) {
+      appliedPrefillKey.value = ''
+      resetFlow()
+      return
+    }
+    applyMovementPrefill(prefill)
+  },
   { immediate: true }
 )
 
@@ -367,6 +377,7 @@ function resetCurrentItem() {
   selectedItem.value = null
   selectedVariation.value = null
   form.value = { qty: '', supplier: '', unitCost: '', requestedBy: '', requestedByPersonId: '', destination: '', docRef: '', note: '' }
+  exitDate.value = todayInputValue()
   personSelectVal.value = ''
   destSelectVal.value = ''
   movementDestinationId.value = ''
@@ -720,6 +731,13 @@ const saidaExceedsStock = computed(() =>
   parsedQty.value > selectedAvailableStock.value
 )
 
+// Saldo previsto; sem previsão enquanto o saldo atual não foi conferido.
+const stockAfterMovement = computed(() => {
+  if (!parsedQty.value || !selectedVariation.value || selectedVariation.value.stockConfirmed === false || saidaExceedsStock.value) return null
+  const stock = Number(selectedVariation.value.stock || 0)
+  return activeSubTab.value === 'entrada' ? stock + parsedQty.value : stock - parsedQty.value
+})
+
 const canConfirm = computed(() => {
   if (!parsedQty.value) return false
   if (saidaExceedsStock.value) return false
@@ -733,11 +751,12 @@ const canConfirm = computed(() => {
 const formBlockReason = computed(() => {
   if (!selectedVariation.value) return ''
   if (!parsedQty.value) return 'Informe uma quantidade maior que zero.'
-  if (saidaExceedsStock.value) return `Estoque disponivel: ${selectedAvailableStock.value} ${selectedItem.value?.unit || ''}.`
-  if (activeSubTab.value === 'entrada' && form.value.unitCost !== '' && parsedUnitCost.value === null) return 'Informe um custo valido ou deixe vazio.'
+  if (saidaExceedsStock.value) return `Estoque disponível: ${selectedAvailableStock.value} ${selectedItem.value?.unit || ''}.`
+  if (activeSubTab.value === 'entrada' && form.value.unitCost !== '' && parsedUnitCost.value === null) return 'Informe um custo válido ou deixe vazio.'
   if (activeSubTab.value === 'saida' && !form.value.requestedBy.trim()) return 'Selecione quem retirou.'
   if (activeSubTab.value === 'saida' && !requestedPersonIsValid.value) return 'Quem retirou precisa ser uma pessoa cadastrada.'
   if (activeSubTab.value === 'saida' && !form.value.destination.trim()) return 'Selecione ou informe o destino.'
+  if (activeSubTab.value === 'saida' && (!exitDate.value || exitDate.value > todayInputValue())) return 'Informe uma data de retirada válida.'
   return ''
 })
 
@@ -881,7 +900,7 @@ async function confirmQuickEntryQueue() {
     const created = await addMovementBatch('entrada', quickEntryQueue.value, {})
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     successWithHistoryAction(`${created.length} entrada${created.length === 1 ? '' : 's'} registrada${created.length === 1 ? '' : 's'}.`)
     quickEntryQueue.value = []
@@ -1046,6 +1065,10 @@ function clearQuickExitQueue() {
 
 async function confirmQuickExitQueue() {
   if (quickExitPending.value || !quickExitQueue.value.length) return
+  if (!quickExitDate.value || quickExitDate.value > todayInputValue()) {
+    error('Informe uma data de retirada válida.')
+    return
+  }
   const totals = new Map()
   for (const line of quickExitQueue.value) totals.set(line.variationId, (totals.get(line.variationId) || 0) + Number(line.qty || 0))
   for (const [variationId, qty] of totals.entries()) {
@@ -1058,14 +1081,15 @@ async function confirmQuickExitQueue() {
   }
   try {
     quickExitPending.value = true
-    const created = await addMovementBatch('saida', quickExitQueue.value, {})
+    const created = await addMovementBatch('saida', quickExitQueue.value, movementDateFields(quickExitDate.value))
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     for (const movement of created) notifyStockAlert(movement)
     successWithHistoryAction(`${created.length} saída${created.length === 1 ? '' : 's'} registrada${created.length === 1 ? '' : 's'}.`)
     quickExitQueue.value = []
+    quickExitDate.value = todayInputValue()
     nextTick(() => focusRef(quickExitSearchInputEl))
   } catch (e) {
     error(e.message)
@@ -1126,10 +1150,11 @@ async function confirmCurrentMovement() {
   try {
     confirmPending.value = true
     await ensureSuppliersForLines([line])
-    const created = await addMovementBatch(activeSubTab.value, [line], {})
+    const fields = activeSubTab.value === 'saida' ? movementDateFields(exitDate.value) : {}
+    const created = await addMovementBatch(activeSubTab.value, [line], fields)
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     for (const movement of created) notifyStockAlert(movement)
 
@@ -1166,13 +1191,15 @@ function variationLabel(v, item) {
 function notifyStockAlert(movement) {
   const variation = variations.value.find(v => v.id === movement.variationId)
   const item = items.value.find(i => i.id === movement.itemId)
-  const status = stockAlertTransition(movement, variation, item)
+  const stockAfter = movement.currentStock ?? movement.stockAfter
+  const stockBefore = movement.currentStockBefore ?? movement.stockBefore
+  const status = stockAlertTransition({ ...movement, stockBefore, stockAfter }, variation, item)
   if (!status) return
   const detail = variation ? ` (${variationLabel({ ...variation, values: movement.variationValues, extras: movement.variationExtras }, item)})` : ''
   const unit = movement.itemUnit || item?.unit || ''
   error(status === 'zero'
     ? `${movement.itemName || item?.name || 'Produto'}${detail} ficou sem estoque.`
-    : `${movement.itemName || item?.name || 'Produto'}${detail} entrou em alerta de estoque: ${movement.stockAfter} ${unit}.`
+    : `${movement.itemName || item?.name || 'Produto'}${detail} entrou em alerta de estoque: ${stockAfter} ${unit}.`
   )
 }
 
@@ -1425,7 +1452,7 @@ const editMovementBlockReason = computed(() => {
   if (!editMovForm.value.reason?.trim()) return 'Informe o motivo da correção.'
   const qty = Number(editMovForm.value.qty)
   if (!Number.isFinite(qty) || qty <= 0) return 'Informe uma quantidade maior que zero.'
-  if (editingMovement.value.type === 'entrada' && editUnitCostInvalid.value) return 'Informe um custo valido ou deixe vazio.'
+  if (editingMovement.value.type === 'entrada' && editUnitCostInvalid.value) return 'Informe um custo válido ou deixe vazio.'
   if (editingMovement.value.type === 'saida' && !editMovForm.value.requestedBy.trim()) return 'Selecione quem retirou.'
   if (editingMovement.value.type === 'saida' && !editRequestedPersonIsValid.value) return 'Quem retirou precisa ser uma pessoa cadastrada.'
   if (editingMovement.value.type === 'saida' && !editMovForm.value.destination.trim()) return 'Selecione ou informe o destino.'
@@ -1726,292 +1753,215 @@ defineExpose({
       </div>
 
       <!-- ===== STEP 3: Form ===== -->
-      <div
-        v-else-if="step === 3"
-        class="rounded-xl border shadow-sm"
-        :class="activeSubTab === 'entrada'
-          ? 'border-green-400/70 dark:border-green-700/80'
-          : 'border-red-400/70 dark:border-red-700/80'"
-      >
-
-        <!-- Header -->
-        <div
-          class="flex items-center gap-3 px-4 py-3 border-b rounded-t-xl"
-          :class="activeSubTab === 'entrada'
-            ? 'border-green-200 bg-green-50/80 dark:border-green-900/60 dark:bg-green-950/20'
-            : 'border-red-200 bg-red-50/80 dark:border-red-900/60 dark:bg-red-950/20'"
-        >
-          <button
-            class="p-1 rounded-md hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-400 transition-colors cursor-pointer"
-            title="Voltar para variações"
-            @click="backToStep2"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
-            </svg>
-          </button>
-          <span
-            class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-            :class="activeSubTab === 'entrada'
-              ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
-              : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'"
-          >
-            {{ activeSubTab === 'entrada' ? 'Entrada' : 'Saída' }}
-          </span>
-          <div class="flex-1 min-w-0">
-            <p class="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Movimentando agora</p>
-            <p class="text-base font-semibold text-gray-800 dark:text-gray-100 truncate">{{ selectedItem?.name }}</p>
-            <p class="text-[11px] text-gray-400 dark:text-gray-500 truncate">
-              {{ hierarchyLabel(selectedItem) }} · {{ variationLabel(selectedVariation, selectedItem) }}
-            </p>
+      <div v-else-if="step === 3" class="movement-entry" :class="activeSubTab === 'entrada' ? 'movement-entry-in' : 'movement-entry-out'">
+        <aside class="movement-summary" aria-label="Material selecionado">
+          <div class="movement-summary-material">
+            <span class="movement-summary-type">{{ activeSubTab === 'entrada' ? 'Entrada' : 'Saída' }}</span>
+            <h2>{{ selectedItem?.name }}</h2>
+            <p>{{ hierarchyLabel(selectedItem) }}</p>
+            <AttributeBadges class="mt-3" :item="selectedItem" :variation="selectedVariation" />
+            <p v-if="selectedVariation?.location || selectedItem?.location" class="movement-summary-location">Guardado em {{ selectedVariation?.location || selectedItem?.location }}</p>
           </div>
-          <!-- Estoque atual badge -->
-          <div class="flex-shrink-0 text-right">
-            <p class="text-[10px] text-gray-400 dark:text-gray-500 uppercase tracking-wider">Estoque</p>
-            <p class="text-sm font-bold text-gray-700 dark:text-gray-200">{{ selectedVariation?.stock }} <span class="font-normal text-xs">{{ selectedItem?.unit }}</span></p>
-          </div>
-        </div>
-
-        <!-- Form body -->
-        <form
-          class="bg-white dark:bg-gray-900 p-5 rounded-b-xl"
-          @submit.prevent="tryConfirmCurrentMovement"
-        >
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4 content-start">
-
-          <!-- Quantidade -->
-          <div class="md:col-span-2">
-            <label class="block text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1 uppercase tracking-wider">
-              Quantidade <span class="text-red-500">*</span>
-            </label>
-            <div class="flex items-center gap-2">
-              <input
-                ref="qtyInputEl"
-                v-model="form.qty"
-                type="number"
-                min="0"
-                step="1"
-                placeholder="0"
-                class="w-36 px-3 py-2.5 text-sm border rounded-lg bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-1 transition-colors"
-                :class="movementFormAttempted && saidaExceedsStock
-                  ? 'border-amber-400 dark:border-amber-700 focus:border-amber-500 focus:ring-amber-500'
-                  : 'border-gray-300 dark:border-gray-600 focus:border-primary-500 focus:ring-primary-500'"
-                @keydown.enter.prevent="tryConfirmCurrentMovement"
-              />
-              <span class="text-sm text-gray-500 dark:text-gray-400">{{ selectedItem?.unit }}</span>
-            </div>
-            <p v-if="movementFormAttempted && saidaExceedsStock" class="text-xs text-amber-600 dark:text-amber-400 mt-1">
-              Quantidade excede o estoque disponivel ({{ selectedAvailableStock }} {{ selectedItem?.unit }}).
-            </p>
-            <p v-else-if="activeSubTab === 'saida' && selectedVariation" class="text-xs text-gray-400 dark:text-gray-500 mt-1">
-              Disponivel: {{ selectedAvailableStock }} {{ selectedItem?.unit }}
-            </p>
-          </div>
-
-          <!-- ENTRADA fields -->
-          <template v-if="activeSubTab === 'entrada'">
+          <dl class="movement-balance" aria-live="polite">
             <div>
-              <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Fornecedor</label>
-              <div class="relative">
-                <div v-if="supplierDropdownOpen" class="fixed inset-0 z-10" @click="closeSupplierDropdown"></div>
+              <dt>{{ selectedVariation?.stockConfirmed === false ? 'Saldo a conferir' : 'Saldo atual' }}</dt>
+              <dd>{{ selectedVariation?.stock }} <small>{{ selectedItem?.unit }}</small></dd>
+            </div>
+            <div v-if="stockAfterMovement !== null" class="movement-balance-after">
+              <dt>{{ activeSubTab === 'entrada' ? 'Depois da entrada' : 'Depois da saída' }}</dt>
+              <dd>{{ stockAfterMovement }} <small>{{ selectedItem?.unit }}</small></dd>
+            </div>
+          </dl>
+          <button type="button" class="movement-summary-change" @click="backToStep2">Escolher outra variação</button>
+        </aside>
+
+        <form class="movement-form" @submit.prevent="tryConfirmCurrentMovement">
+          <div class="movement-fields">
+            <!-- Quantidade -->
+            <div>
+              <label class="movement-label" for="movement-qty">Quantidade <span class="movement-required" aria-hidden="true">*</span></label>
+              <div class="movement-qty">
                 <input
-                  v-model="form.supplier"
-                  type="text"
-                  role="combobox"
-                  aria-controls="supplier-options"
-                  :aria-expanded="supplierDropdownOpen"
-                  :aria-activedescendant="supplierActiveIndex >= 0 ? `supplier-option-${filteredSuppliers[supplierActiveIndex]?.id}` : undefined"
-                  placeholder="Buscar ou digitar fornecedor..."
-                  class="w-full px-3 py-2.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500 transition-colors"
-                  @focus="openSupplierDropdown"
-                  @input="openSupplierDropdown"
-                  @blur="closeSupplierDropdown"
-                  @keydown="handleSupplierKeydown"
+                  id="movement-qty"
+                  ref="qtyInputEl"
+                  v-model="form.qty"
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="0"
+                  class="ds-input"
+                  aria-describedby="movement-qty-help"
+                  :aria-invalid="saidaExceedsStock"
+                  @keydown.enter.prevent="tryConfirmCurrentMovement"
                 />
-                <div
-                  v-if="supplierDropdownOpen"
-                  id="supplier-options"
-                  ref="supplierListEl"
-                  role="listbox"
-                  class="absolute z-20 mt-1 w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl overflow-hidden"
-                >
-                  <div class="max-h-56 overflow-y-auto py-1">
-                    <button
-                      v-for="(supplier, index) in filteredSuppliers"
-                      :id="`supplier-option-${supplier.id}`"
-                      :key="supplier.id"
-                      type="button"
-                      role="option"
-                      tabindex="-1"
-                      :aria-selected="supplierActiveIndex === index"
-                      class="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2 text-gray-800 dark:text-gray-100 hover:bg-gray-50 dark:hover:bg-gray-700/60 transition-colors"
-                      :class="supplierActiveIndex === index ? 'bg-gray-50 dark:bg-gray-700/60' : ''"
-                      @mouseenter="supplierActiveIndex = index"
-                      @mousedown.prevent="selectSupplier(supplier)"
-                    >
-                      <span class="font-medium truncate">{{ supplier.name }}</span>
-                      <span v-if="supplier.description" class="text-xs text-gray-400 dark:text-gray-500 flex-shrink-0">{{ supplier.description }}</span>
-                    </button>
-                    <p v-if="!filteredSuppliers.length" class="px-3 py-2 text-sm text-gray-400 dark:text-gray-500">
-                      Nenhum fornecedor cadastrado encontrado.
-                    </p>
+                <span aria-hidden="true">{{ selectedItem?.unit }}</span>
+              </div>
+              <p id="movement-qty-help" class="movement-help" :class="{ 'movement-help-error': saidaExceedsStock }">
+                <template v-if="saidaExceedsStock">Só há {{ selectedAvailableStock }} {{ selectedItem?.unit }} em estoque.</template>
+              </p>
+            </div>
+
+            <!-- ENTRADA fields -->
+            <template v-if="activeSubTab === 'entrada'">
+              <div>
+                <label class="movement-label" for="movement-cost">Custo unitário (R$)</label>
+                <input
+                  id="movement-cost"
+                  v-model="form.unitCost"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  placeholder="Opcional"
+                  class="ds-input"
+                  :aria-invalid="movementFormAttempted && form.unitCost !== '' && parsedUnitCost === null"
+                />
+              </div>
+              <div>
+                <label class="movement-label" for="movement-supplier">Fornecedor</label>
+                <div class="relative">
+                  <input
+                    id="movement-supplier"
+                    v-model="form.supplier"
+                    type="text"
+                    role="combobox"
+                    aria-controls="supplier-options"
+                    :aria-expanded="supplierDropdownOpen"
+                    :aria-activedescendant="supplierActiveIndex >= 0 ? `supplier-option-${filteredSuppliers[supplierActiveIndex]?.id}` : undefined"
+                    placeholder="Buscar ou digitar fornecedor..."
+                    class="ds-input"
+                    autocomplete="off"
+                    @focus="openSupplierDropdown"
+                    @input="openSupplierDropdown"
+                    @blur="closeSupplierDropdown"
+                    @keydown="handleSupplierKeydown"
+                  />
+                  <div
+                    v-if="supplierDropdownOpen"
+                    id="supplier-options"
+                    ref="supplierListEl"
+                    role="listbox"
+                    class="ds-menu ds-pop absolute z-20 mt-1 w-full overflow-hidden"
+                  >
+                    <div class="max-h-56 overflow-y-auto py-1">
+                      <button
+                        v-for="(supplier, index) in filteredSuppliers"
+                        :id="`supplier-option-${supplier.id}`"
+                        :key="supplier.id"
+                        type="button"
+                        role="option"
+                        tabindex="-1"
+                        :aria-selected="supplierActiveIndex === index"
+                        class="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2 text-gray-800 dark:text-gray-100 hover:bg-gray-50 dark:hover:bg-gray-700/60 transition-colors"
+                        :class="supplierActiveIndex === index ? 'bg-gray-50 dark:bg-gray-700/60' : ''"
+                        @mouseenter="supplierActiveIndex = index"
+                        @mousedown.prevent="selectSupplier(supplier)"
+                      >
+                        <span class="font-medium truncate">{{ supplier.name }}</span>
+                        <span v-if="supplier.description" class="text-xs text-gray-400 dark:text-gray-500 flex-shrink-0">{{ supplier.description }}</span>
+                      </button>
+                      <p v-if="!filteredSuppliers.length" class="px-3 py-2 text-sm text-gray-400 dark:text-gray-500">
+                        Nenhum fornecedor cadastrado encontrado.
+                      </p>
+                    </div>
                   </div>
                 </div>
+                <p v-if="form.supplier && !supplierNameExists" class="movement-help">Novo fornecedor: será cadastrado ao registrar.</p>
               </div>
-              <p class="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
-                {{ form.supplier && !supplierNameExists ? 'Novo fornecedor sera cadastrado ao confirmar.' : 'Selecione um cadastrado para evitar duplicatas.' }}
-              </p>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Custo unitario</label>
-              <input
-                v-model="form.unitCost"
-                type="number"
-                min="0"
-                step="0.01"
-                placeholder="Opcional"
-                class="w-full px-3 py-2.5 text-sm border rounded-lg bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-1 transition-colors"
-                :class="movementFormAttempted && form.unitCost !== '' && parsedUnitCost === null
-                  ? 'border-amber-400 dark:border-amber-700 focus:border-amber-500 focus:ring-amber-500'
-                  : 'border-gray-300 dark:border-gray-600 focus:border-primary-500 focus:ring-primary-500'"
-              />
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Nº Documento</label>
-              <div
-                class="flex items-stretch rounded-xl border transition-colors"
-                :class="docType !== 'sem' ? 'border-gray-300 dark:border-gray-600 focus-within:border-primary-500 focus-within:ring-1 focus-within:ring-primary-500' : 'border-gray-200 dark:border-gray-700'"
-              >
-                <div class="relative flex-shrink-0 border-r border-gray-200 dark:border-gray-700">
-                  <select
-                    v-model="docType"
-                    aria-label="Tipo de documento"
-                    class="h-full min-w-28 rounded-l-xl border-0 px-3 py-2.5 text-xs font-semibold transition-colors focus:outline-none"
-                    :class="docType !== 'sem'
-                      ? 'bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 hover:bg-primary-100 dark:hover:bg-primary-900/30'
-                      : 'bg-gray-50 dark:bg-gray-800/60 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700/60'"
-                    @change="selectDocType(docType)"
-                  >
-                    <option value="sem">Sem doc.</option>
+              <div>
+                <label class="movement-label" for="movement-doc-type">Documento</label>
+                <div class="movement-document">
+                  <select id="movement-doc-type" v-model="docType" class="ds-input" @change="selectDocType(docType)">
+                    <option value="sem">Sem documento</option>
                     <option value="nf">NF-e</option>
-                    <option value="pedido">PC</option>
+                    <option value="pedido">Pedido (PC)</option>
                   </select>
+                  <input
+                    v-if="docType !== 'sem'"
+                    v-model="form.docRef"
+                    type="text"
+                    class="ds-input"
+                    aria-label="Número do documento"
+                    :placeholder="docType === 'nf' ? 'Número da NF-e' : 'Número do pedido'"
+                  />
                 </div>
-                <!-- Number input -->
-                <input
-                  v-if="docType !== 'sem'"
-                  v-model="form.docRef"
-                  type="text"
-                  :placeholder="docType === 'nf' ? 'Número da NF-e...' : 'Número do pedido...'"
-                  class="flex-1 min-w-0 px-3 py-2.5 text-sm bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 placeholder-gray-300 dark:placeholder-gray-600 focus:outline-none rounded-r-xl"
-                />
-                <span
-                  v-else
-                  class="flex-1 flex items-center px-3 text-xs text-gray-400 dark:text-gray-500 italic bg-white dark:bg-gray-800 rounded-r-xl"
-                >Sem documento</span>
               </div>
-            </div>
-          </template>
+            </template>
 
-          <!-- SAÍDA fields -->
-          <template v-else>
-            <div>
-              <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-                Quem retirou <span class="text-red-500">*</span>
-              </label>
-              <template v-if="activePeople.length">
-                <PersonPicker
-                  :model-value="form.requestedBy"
-                  placeholder="Buscar pessoa cadastrada..."
-                  :invalid="movementFormAttempted && Boolean(form.requestedBy) && !requestedPersonIsValid"
-                  @update:model-value="value => { form.requestedBy = value; syncRequestedPersonFromInput() }"
-                  @select="selectRequestedPerson"
-                />
-                <p v-if="movementFormAttempted && form.requestedBy && !requestedPersonIsValid" class="mt-1 text-xs text-amber-600 dark:text-amber-400">
-                  Selecione uma pessoa cadastrada.
-                </p>
-              </template>
-              <p v-else class="rounded-xl border border-dashed border-gray-300 dark:border-gray-700 px-3 py-2.5 text-sm text-gray-500 dark:text-gray-400">
-                Cadastre pessoas antes de registrar saidas.
-              </p>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-                Local de destino <span class="text-red-500">*</span>
-              </label>
-              <template v-if="activeDestinations.length">
-                <DestinationTreePicker
-                  v-model="movementDestinationId"
-                  :linked-ids="linkedDestinationIds"
-                  allow-other
-                  placeholder="Pesquisar destino..."
-                  other-label="Outro (digitar)..."
-                  @select="handleMovementDestinationSelect"
-                  @clear="handleMovementDestinationClear"
-                  @other="handleMovementDestinationOther"
-                />
+            <!-- SAÍDA fields -->
+            <template v-else>
+              <div>
+                <label class="movement-label" for="movement-exit-date">Data da retirada</label>
+                <input id="movement-exit-date" v-model="exitDate" :max="todayInputValue()" type="date" class="ds-input" required />
+              </div>
+              <div>
+                <span class="movement-label">Quem retirou <span class="movement-required" aria-hidden="true">*</span></span>
+                <template v-if="activePeople.length">
+                  <PersonPicker
+                    :model-value="form.requestedBy"
+                    placeholder="Buscar pessoa cadastrada..."
+                    :invalid="movementFormAttempted && Boolean(form.requestedBy) && !requestedPersonIsValid"
+                    @update:model-value="value => { form.requestedBy = value; syncRequestedPersonFromInput() }"
+                    @select="selectRequestedPerson"
+                  />
+                  <p v-if="movementFormAttempted && form.requestedBy && !requestedPersonIsValid" class="movement-help movement-help-error">
+                    Selecione uma pessoa cadastrada.
+                  </p>
+                </template>
+                <p v-else class="movement-help">Cadastre pessoas antes de registrar saídas.</p>
+              </div>
+              <div>
+                <span class="movement-label">Local de destino <span class="movement-required" aria-hidden="true">*</span></span>
+                <template v-if="activeDestinations.length">
+                  <DestinationTreePicker
+                    v-model="movementDestinationId"
+                    :linked-ids="linkedDestinationIds"
+                    allow-other
+                    placeholder="Pesquisar destino..."
+                    other-label="Outro (digitar)..."
+                    @select="handleMovementDestinationSelect"
+                    @clear="handleMovementDestinationClear"
+                    @other="handleMovementDestinationOther"
+                  />
+                  <input
+                    v-if="destSelectVal === '__outro__'"
+                    v-model="form.destination"
+                    type="text"
+                    aria-label="Outro destino"
+                    placeholder="Digite o destino..."
+                    class="ds-input mt-2"
+                    autofocus
+                  />
+                </template>
                 <input
-                  v-if="destSelectVal === '__outro__'"
+                  v-else
                   v-model="form.destination"
                   type="text"
-                  placeholder="Digite o destino..."
-                  class="mt-2 w-full px-3 py-2.5 text-sm border border-gray-300 dark:border-gray-600 rounded-xl bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500 transition-colors"
-                  autofocus
+                  aria-label="Local de destino"
+                  placeholder="Ex: Obra São Paulo, Depósito B..."
+                  class="ds-input"
                 />
-              </template>
-              <input
-                v-else
-                v-model="form.destination"
-                type="text"
-                placeholder="Ex: Obra São Paulo, Depósito B..."
-                class="w-full px-3 py-2.5 text-sm border border-gray-300 dark:border-gray-600 rounded-xl bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500 transition-colors"
-              />
-            </div>
-          </template>
+              </div>
+            </template>
 
-          <!-- Observação (both) -->
-          <div class="md:col-span-2">
-            <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Observação</label>
-            <input
-              v-model="form.note"
-              type="text"
-              placeholder="Observação opcional..."
-              class="w-full px-3 py-2.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500 transition-colors"
-            />
+            <!-- Observação (both) -->
+            <div class="movement-field-wide">
+              <label class="movement-label" for="movement-note">Observação</label>
+              <input id="movement-note" v-model="form.note" type="text" placeholder="Opcional" class="ds-input" />
+            </div>
           </div>
 
-          <div class="md:col-span-2 border-t border-gray-200 dark:border-gray-700 pt-4 flex flex-wrap items-center gap-3">
-            <button
-              type="submit"
-              class="px-5 py-2.5 text-sm font-medium rounded-lg transition-colors flex items-center gap-2"
-              :class="canConfirm && !confirmPending
-                ? activeSubTab === 'entrada'
-                  ? 'bg-[var(--ds-success-solid)] hover:bg-[var(--ds-success-hover)] text-white'
-                  : 'bg-[var(--ds-danger-solid)] hover:bg-[var(--ds-danger-hover)] text-white'
-                : 'bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed'"
-              :aria-disabled="!canConfirm || confirmPending"
-              :disabled="confirmPending"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <footer class="movement-form-actions">
+            <button type="submit" class="ds-button ds-button-lg movement-submit" :disabled="confirmPending">
+              <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                 <path v-if="activeSubTab === 'entrada'" stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m0-15 6 6m-6-6-6 6" />
                 <path v-else stroke-linecap="round" stroke-linejoin="round" d="M12 19.5v-15m0 15-6-6m6 6 6-6" />
               </svg>
-              {{ confirmPending ? 'Registrando...' : activeSubTab === 'entrada' ? 'Registrar entrada' : 'Registrar saida' }}
+              {{ confirmPending ? 'Registrando...' : activeSubTab === 'entrada' ? 'Registrar entrada' : 'Registrar saída' }}
             </button>
-            <button
-              type="button"
-              class="px-4 py-2.5 text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg transition-colors"
-              @click="resetCurrentItem"
-            >
-              Voltar a selecao
-            </button>
-            <p v-if="visibleFormBlockReason" class="text-xs text-amber-600 dark:text-amber-400">
-              {{ visibleFormBlockReason }}
-            </p>
-          </div>
-          </div>
+            <AppButton variant="ghost" size="lg" @click="resetCurrentItem">Trocar material</AppButton>
+            <p v-if="visibleFormBlockReason" class="movement-help movement-help-error" role="alert">{{ visibleFormBlockReason }}</p>
+          </footer>
         </form>
-
       </div>
 
     </template>
@@ -2519,6 +2469,10 @@ defineExpose({
           </div>
 
           <div class="border-t border-gray-200 p-4 dark:border-gray-700">
+            <label class="mb-3 block">
+              <span class="ds-label">Data da retirada</span>
+              <input v-model="quickExitDate" :max="todayInputValue()" type="date" class="ds-input w-full" :disabled="quickExitPending" required />
+            </label>
             <button
               type="button"
               class="w-full rounded-lg px-4 py-2.5 text-sm font-medium transition-colors"
@@ -3085,6 +3039,58 @@ defineExpose({
 .movement-next { padding: 7px 8px; border: 1px solid var(--ds-border); border-radius: 6px; color: var(--ds-text); font-size: 12px; font-weight: 500; text-align: center; white-space: nowrap; }
 .movement-result-button:hover:not(:disabled) .movement-next, .movement-result-button:focus-visible .movement-next { background: var(--ds-active-bg); border-color: var(--ds-active-text); color: var(--ds-active-text); }
 .movement-result-button:disabled .movement-next { color: var(--ds-text-subtle); }
+/* Etapa 2: formulário e resumo do material. */
+.movement-entry { --movement-tone: var(--ds-success); --movement-solid: var(--ds-success-solid); --movement-solid-hover: var(--ds-success-hover); display: grid; grid-template-columns: minmax(0, 1fr) 320px; align-items: start; gap: 16px; max-width: 1280px; }
+.movement-entry-out { --movement-tone: var(--ds-danger); --movement-solid: var(--ds-danger-solid); --movement-solid-hover: var(--ds-danger-hover); }
+.movement-form, .movement-summary { min-width: 0; border: 1px solid var(--ds-border); border-radius: var(--ds-radius-card); background: var(--ds-panel); }
+.movement-form { grid-column: 1; grid-row: 1; }
+.movement-summary { grid-column: 2; grid-row: 1; }
+.movement-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; padding: 20px; }
+.movement-field-wide { grid-column: 1 / -1; }
+.movement-entry .movement-label { font-size: 13px; }
+.movement-required { color: var(--ds-danger); }
+.movement-form :deep(input), .movement-form select { width: 100%; min-height: 44px; border: 1px solid var(--ds-control-border); border-radius: var(--ds-radius-control); background-color: var(--ds-control-bg); font-size: 15px; }
+.movement-form :deep(input[aria-invalid="true"]) { border-color: var(--ds-danger); }
+.movement-form :deep(:is(input, select):focus) { border-color: var(--ds-active-text); outline: 1px solid var(--ds-active-text); outline-offset: 0; box-shadow: none; }
+.movement-qty { position: relative; }
+.movement-qty input { height: 44px; padding-block: 0; padding-right: 56px; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.movement-qty > span { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); color: var(--ds-text-muted); font-size: 14px; pointer-events: none; }
+.movement-document { display: flex; gap: 8px; }
+.movement-document > * { flex: 1 1 0; min-width: 0; }
+.movement-help { margin-top: 6px; color: var(--ds-text-muted); font-size: 13px; }
+.movement-help:empty { display: none; }
+.movement-help-error { color: var(--ds-danger); }
+.movement-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 16px 20px; border-top: 1px solid var(--ds-border-subtle); }
+.movement-form-actions > .movement-help { margin: 0 0 0 8px; }
+.movement-submit { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding-inline: 20px; background: var(--movement-solid); color: var(--ds-primary-text); }
+.movement-submit:hover { background: var(--movement-solid-hover); }
+.movement-submit:disabled { opacity: .6; cursor: progress; }
+.movement-submit svg { width: 16px; height: 16px; }
+.movement-summary-material { padding: 20px; }
+.movement-summary-type { color: var(--movement-tone); font-size: 13px; font-weight: 600; }
+.movement-summary h2 { margin-top: 2px; font-size: 18px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.movement-summary-material > p { margin-top: 4px; color: var(--ds-text-muted); font-size: 13px; }
+.movement-summary-material > .movement-summary-location { margin-top: 12px; color: var(--ds-text-soft); }
+.movement-balance { display: grid; gap: 10px; padding: 16px 20px; border-block: 1px solid var(--ds-border-subtle); }
+.movement-balance > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.movement-balance dt { color: var(--ds-text-soft); font-size: 14px; }
+.movement-balance dd { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.movement-balance small { color: var(--ds-text-muted); font-size: 13px; font-weight: 400; }
+.movement-balance-after dd { color: var(--movement-tone); font-size: 24px; }
+.movement-summary-change { width: 100%; min-height: 44px; padding: 10px 20px; color: var(--ds-text-soft); font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; }
+.movement-summary-change:hover { color: var(--ds-text); text-decoration: underline; }
+@media (max-width: 900px) {
+  .movement-entry { grid-template-columns: minmax(0, 1fr); }
+  .movement-summary, .movement-form { grid-column: 1; grid-row: auto; }
+}
+@media (max-width: 560px) {
+  .movement-fields { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px; }
+  .movement-summary-material, .movement-balance { padding: 14px 16px; }
+  .movement-summary-change { padding-inline: 16px; }
+  .movement-form-actions { padding: 16px; }
+  .movement-submit { flex: 1 1 100%; }
+  .movement-form-actions > .ds-button-ghost { flex: 1 1 100%; }
+}
 .quick-movement-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 20px; }
 .quick-movement-editor { display: grid; gap: 20px; min-width: 0; }
 .quick-search-panel, .quick-details-panel { padding: 16px; background: var(--ds-panel); border: 1px solid var(--ds-border); border-radius: 8px; min-width: 0; }

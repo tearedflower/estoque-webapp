@@ -15,7 +15,7 @@ export const DB_PATH = process.env.DB_PATH
 
 mkdirSync(dirname(DB_PATH), { recursive: true })
 
-const CURRENT_SCHEMA_VERSION = 9
+const CURRENT_SCHEMA_VERSION = 11
 const databaseExisted = existsSync(DB_PATH)
 const db = new Database(DB_PATH)
 const previousSchemaVersion = db.pragma('user_version', { simple: true })
@@ -464,6 +464,12 @@ if (!epiRoleRuleCols.includes('person_id')) {
 }
 if (!epiRoleRuleCols.includes('allowed_cas')) {
   db.prepare('ALTER TABLE epi_role_rules ADD COLUMN allowed_cas TEXT').run()
+}
+if (!epiRoleRuleCols.includes('alternative')) {
+  db.prepare('ALTER TABLE epi_role_rules ADD COLUMN alternative TEXT').run()
+}
+if (!epiRoleRuleCols.includes('historical_alternative')) {
+  db.prepare('ALTER TABLE epi_role_rules ADD COLUMN historical_alternative TEXT').run()
 }
 if (!epiRoleRuleCols.includes('days')) {
   db.prepare("ALTER TABLE epi_role_rules ADD COLUMN days INTEGER NOT NULL DEFAULT 30").run()

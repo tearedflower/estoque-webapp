@@ -1,0 +1,16 @@
+**
+!package.json
+!package-lock.json
+!server/
+!server/**
+!src/
+!src/**
+!dist/
+!dist/**
+!deploy/
+!deploy/proliant/
+!deploy/proliant/Dockerfile
+server/backups/**
+server/photo-uploads*/**
+server/**/*.db
+server/**/*.db-*

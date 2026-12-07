@@ -8,7 +8,7 @@ import { requireAdmin, requireAuth, requireOperator } from '../middleware/auth.j
 import { findDuplicateItem, normalizeItemIdentity } from '../utils/catalogIdentity.js'
 import { calculateStockAfter, hasEnoughStock, isAdminStockAdjustment, parsePositiveQty } from '../utils/stockMath.js'
 import { getDestinationFullName } from '../utils/destinations.js'
-import { epiRuleMatchesPerson, epiVariationCa, matchesAllowedCa, matchesRequiredEpiAttributes } from '../../src/utils/epiSheet.js'
+import { epiRuleMatchesPerson, epiVariationCa, matchesAllowedCa, matchesEpiAlternative, matchesRequiredEpiAttributes } from '../../src/utils/epiSheet.js'
 
 import { idempotent } from '../middleware/idempotency.js'
 import { auditMovement, reconcileMovementBalances } from '../services/movementLedger.js'
@@ -75,7 +75,7 @@ function validateMovementPerson(fields) {
   return { ok: true, requestedBy: row.name, requestedByPersonId: row.id, person: { id: row.id, role: row.role_text } }
 }
 
-function validateDeliveryCa(person, variation) {
+function validateDeliveryCa(person, variation, variationId) {
   if (!person) return null
   const rules = db.prepare(`
     SELECT role_name, person_id, allowed_cas, required_attributes FROM epi_role_rules
@@ -86,10 +86,19 @@ function validateDeliveryCa(person, variation) {
     allowedCas: JSON.parse(rule.allowed_cas),
     requiredAttributes: JSON.parse(rule.required_attributes),
   }))
-  if (!rules.length) return null
-
   const values = JSON.parse(variation.vals || '{}')
   const extras = JSON.parse(variation.extras || '{}')
+  const alternatives = db.prepare(`
+    SELECT role_name, person_id, alternative FROM epi_role_rules
+    WHERE active = 1 AND json_extract(alternative, '$.variationId') = ?
+  `).all(variationId).filter(rule => epiRuleMatchesPerson({
+    roleName: rule.role_name, personId: rule.person_id,
+  }, person)).map(rule => JSON.parse(rule.alternative))
+  if (alternatives.some(alternative => matchesEpiAlternative(alternative, variationId, variation.item_id, values, extras))) {
+    return { values, extras }
+  }
+  if (alternatives.length) return { error: 'O cadastro da variação mudou. Confira o EPI alternativo na regra do cargo.' }
+  if (!rules.length) return null
   if (rules.some(rule => matchesAllowedCa(rule, values, extras) && matchesRequiredEpiAttributes(rule, values, extras))) {
     return { values, extras }
   }
@@ -298,7 +307,7 @@ router.post('/', requireAuth, requireOperator, idempotent(db, (req, res) => {
   if (!supplierValidation.ok) return res.status(400).json({ error: supplierValidation.error })
   const personValidation = m.type === 'saida' && !isStockAdjustment ? validateMovementPerson(m) : { ok: true, requestedBy: '', requestedByPersonId: '' }
   if (!personValidation.ok) return res.status(400).json({ error: personValidation.error })
-  const delivery = validateDeliveryCa(personValidation.person, variation)
+  const delivery = validateDeliveryCa(personValidation.person, variation, m.variationId)
   if (delivery?.error) return res.status(400).json({ error: delivery.error })
   const variationValues = delivery?.values ?? m.variationValues ?? {}
   const variationExtras = delivery?.extras ?? m.variationExtras ?? {}
@@ -480,7 +489,7 @@ router.post('/batch', requireAuth, requireOperator, idempotent(db, (req, res) =>
     if (!supplierValidation.ok) return res.status(400).json({ error: supplierValidation.error })
     const personValidation = lineType === 'saida' ? validateMovementPerson(rawFields) : { ok: true, requestedBy: '', requestedByPersonId: '' }
     if (!personValidation.ok) return res.status(400).json({ error: personValidation.error })
-    const delivery = validateDeliveryCa(personValidation.person, variation)
+    const delivery = validateDeliveryCa(personValidation.person, variation, item.variationId)
     if (delivery?.error) return res.status(400).json({ error: delivery.error })
     if (delivery) item = { ...item, variationValues: delivery.values, variationExtras: delivery.extras }
     const destinationValidation = lineType === 'saida' ? validateMovementDestination(rawFields) : { ok: true, destination: '' }
@@ -502,11 +511,19 @@ router.post('/batch', requireAuth, requireOperator, idempotent(db, (req, res) =>
     })
   }
 
-  const date = fields.date || new Date().toISOString()
+  const parsedDate = new Date(fields.date || Date.now())
+  if (!Number.isFinite(parsedDate.getTime())) return res.status(400).json({ error: 'Data da movimentação inválida.' })
+  const date = parsedDate.toISOString()
   const created = []
   const initialMovements = []
 
   const createBatch = db.transaction(() => {
+    const findLaterMovement = db.prepare(`
+      SELECT 1 FROM movements WHERE variation_id = ? AND affects_stock = 1 AND date > ? LIMIT 1
+    `)
+    const backdatedVariations = fields.date
+      ? new Set([...liveStockByVariation.keys()].filter(id => findLaterMovement.get(id, date)))
+      : new Set()
     for (const line of prepared.filter(row => row.newCatalog)) {
       const catalog = line.newCatalog
       db.prepare(`INSERT INTO items (id, name, group_name, category, subcategory, unit, min_stock, attributes, location)
@@ -548,6 +565,19 @@ router.post('/batch', requireAuth, requireOperator, idempotent(db, (req, res) =>
         operatorId,
         operatorName,
       }), stockConfirmed: true })
+    }
+
+    if (backdatedVariations.size) {
+      for (const id of backdatedVariations) reconcileMovementBalances(db, id, req.user, 'Recalcular após movimentação retroativa')
+      const read = db.prepare('SELECT * FROM movements WHERE id = ?')
+      for (const movements of [created, initialMovements]) {
+        for (const movement of movements) {
+          if (!backdatedVariations.has(movement.variationId)) continue
+          const currentStockBefore = movement.stockBefore
+          const currentStock = liveStockByVariation.get(movement.variationId)
+          Object.assign(movement, toMovement(read.get(movement.id)), { currentStockBefore, currentStock })
+        }
+      }
     }
 
     const response = { movements: created, initialMovements }

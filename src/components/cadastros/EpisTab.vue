@@ -5,8 +5,8 @@ import { usePeople } from '../../composables/usePeople.js'
 import { useRoles } from '../../composables/useRoles.js'
 import { useEpis } from '../../composables/useEpis.js'
 import { useToast } from '../../composables/useToast.js'
-import { normalizeSearchText } from '../../utils/globalSearch.js'
-import { catalogRowsForTarget, epiVariationCa } from '../../utils/epiSheet.js'
+import { matchesSearchTokens, normalizeSearchText, searchTokens } from '../../utils/globalSearch.js'
+import { canUseEpiAlternative, catalogRowsForTarget, epiVariationCa, isEpiCatalogItem } from '../../utils/epiSheet.js'
 import { groupEpiRolesBySector } from '../../utils/epiRoleSectors.js'
 import AttributeBadges from '../ui/AttributeBadges.vue'
 import AppDialog from '../ui/AppDialog.vue'
@@ -21,6 +21,9 @@ const { people } = usePeople()
 const personNames = computed(() => new Map(people.value.map(person => [person.id, person.name])))
 const {
   roleRules,
+  periodicities,
+  addPeriodicity,
+  editPeriodicity,
   addRoleRule,
   editRoleRule,
   deleteRoleRule,
@@ -43,6 +46,21 @@ const approvedItemId = ref('')
 const approvedCaEdited = ref(false)
 const selectorSaving = ref(false)
 const selectorContext = ref('rule')
+const selectingPeriodicity = computed(() => selectorContext.value === 'periodicity')
+const selectingAlternative = computed(() => selectorContext.value === 'alternative')
+const alternativePrimary = ref(null)
+let onAlternativeSelected = null
+const alternateVariations = computed(() => variations.value.filter(variation =>
+  canUseEpiAlternative(alternativePrimary.value, itemById.value.get(variation.itemId), variation)))
+const periodDays = ref('')
+const validPeriodDays = computed(() => Number.isSafeInteger(Number(periodDays.value)) && Number(periodDays.value) > 0)
+const selectorItems = computed(() => {
+  if (selectingAlternative.value) {
+    const alternateItems = new Set(alternateVariations.value.map(variation => variation.itemId))
+    return items.value.filter(item => alternateItems.has(item.id))
+  }
+  return selectingPeriodicity.value ? items.value.filter(isEpiCatalogItem) : items.value
+})
 const selectorSearch = ref('')
 const linkSingleVariation = ref(false)
 const selectedGroup = ref('')
@@ -50,6 +68,15 @@ const selectedCategory = ref('')
 const selectedSubcategory = ref('')
 const selectedItemId = ref('')
 const modalSelectedTarget = ref(null)
+const selectedAlternativeTarget = computed(() => modalSelectedTarget.value?.targetType === 'variacao' &&
+  alternateVariations.value.some(variation => variation.id === modalSelectedTarget.value.targetKey))
+const selectedPeriodTarget = computed(() => {
+  const target = modalSelectedTarget.value
+  return ['item', 'variacao'].includes(target?.targetType) ? target : null
+})
+const existingPeriod = computed(() => periodicities.value.find(period =>
+  period.targetType === selectedPeriodTarget.value?.targetType && period.targetKey === selectedPeriodTarget.value?.targetKey))
+watch(selectedPeriodTarget, () => { periodDays.value = existingPeriod.value?.days ?? '' })
 
 watch(activeRoles, roles => {
   if (!selectedRoleName.value && roles.length) selectedRoleName.value = roles[0].name
@@ -64,6 +91,11 @@ const targetTypeLabels = {
   variacao: 'Variação',
 }
 const DIRECT_ITEMS_SUBCATEGORY = 'Itens diretos'
+const NO_CATEGORY = 'Sem categoria'
+
+function categoryForPicker(item) {
+  return item.category || NO_CATEGORY
+}
 
 const itemById = computed(() => new Map(items.value.map(item => [item.id, item])))
 const rolesWithEpi = computed(() => new Set(roleRules.value
@@ -140,7 +172,7 @@ const catalogTargets = computed(() => {
     targets.push(target)
   }
 
-  for (const item of items.value) {
+  for (const item of selectorItems.value) {
     if (item.group) add(makeGroupTarget(item.group))
     if (item.group && item.category) add(makeCategoryTarget(item.group, item.category))
     if (item.group && item.category && item.subcategory) {
@@ -149,9 +181,10 @@ const catalogTargets = computed(() => {
     add(makeItemTarget(item))
   }
 
-  for (const variation of variations.value) {
+  const selectableItemIds = new Set(selectorItems.value.map(item => item.id))
+  for (const variation of selectingAlternative.value ? alternateVariations.value : variations.value) {
     const item = itemById.value.get(variation.itemId)
-    if (!item) continue
+    if (!item || !selectableItemIds.has(item.id) || (selectingPeriodicity.value && variation.active === false)) continue
     add(makeVariationTarget(variation, item))
   }
 
@@ -162,14 +195,20 @@ const catalogTargets = computed(() => {
 })
 
 function filterTargets(search) {
-  const q = String(search || '').trim().toLowerCase()
-  if (!q) return catalogTargets.value.slice(0, 16)
-  return catalogTargets.value
-    .filter(target =>
-      target.targetLabel.toLowerCase().includes(q) ||
-      targetTypeLabels[target.targetType].toLowerCase().includes(q)
-    )
-    .slice(0, 20)
+  const tokens = searchTokens(search)
+  const targets = catalogTargets.value.filter(target =>
+    selectorContext.value === 'rule' || ['item', 'variacao'].includes(target.targetType))
+  if (!tokens.length) return targets.slice(0, 16)
+  return targets.filter(target => {
+    const variation = targetVariationRow(target)?.variation
+    return matchesSearchTokens([
+      target.targetLabel,
+      targetTypeLabels[target.targetType],
+      ...Object.values(variation?.values || {}),
+      ...Object.values(variation?.extras || {}),
+      epiVariationCa(variation?.values, variation?.extras),
+    ].join(' '), tokens)
+  }).slice(0, 20)
 }
 
 const modalSearchTargets = computed(() =>
@@ -177,23 +216,22 @@ const modalSearchTargets = computed(() =>
 )
 
 const groups = computed(() =>
-  [...new Set(items.value.map(item => item.group).filter(Boolean))]
+  [...new Set(selectorItems.value.map(item => item.group).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base', numeric: true }))
 )
 
 const categoriesForGroup = computed(() =>
-  [...new Set(items.value
+  [...new Set(selectorItems.value
     .filter(item => item.group === selectedGroup.value)
-    .map(item => item.category)
-    .filter(Boolean))]
+    .map(categoryForPicker))]
     .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base', numeric: true }))
 )
 
 const subcategoriesForCategory = computed(() =>
   {
-    const scopedItems = items.value.filter(item =>
+    const scopedItems = selectorItems.value.filter(item =>
       item.group === selectedGroup.value &&
-      item.category === selectedCategory.value
+      categoryForPicker(item) === selectedCategory.value
     )
     const subcategories = [...new Set(scopedItems.map(item => item.subcategory).filter(Boolean))]
       .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base', numeric: true }))
@@ -207,10 +245,10 @@ const subcategoriesForCategory = computed(() =>
 const itemsForSelection = computed(() =>
   {
     const hasSubcategories = subcategoriesForCategory.value.length > 0
-    return items.value
+    return selectorItems.value
       .filter(item => {
         if (!selectedGroup.value || item.group !== selectedGroup.value) return false
-        if (!selectedCategory.value || item.category !== selectedCategory.value) return false
+        if (!selectedCategory.value || categoryForPicker(item) !== selectedCategory.value) return false
         if (selectedSubcategory.value === DIRECT_ITEMS_SUBCATEGORY) return !item.subcategory
         if (hasSubcategories && selectedSubcategory.value) return item.subcategory === selectedSubcategory.value
         if (hasSubcategories && !selectedSubcategory.value) return false
@@ -221,7 +259,7 @@ const itemsForSelection = computed(() =>
 )
 
 const selectedItem = computed(() => itemById.value.get(selectedItemId.value))
-const variationsForSelectedItem = computed(() => variations.value
+const variationsForSelectedItem = computed(() => (selectingAlternative.value ? alternateVariations.value : variations.value)
   .filter(variation => variation.itemId === selectedItemId.value && variation.active !== false))
 
 const modalSelectedLabel = computed(() =>
@@ -235,16 +273,16 @@ function itemStock(item) {
 }
 
 function itemsInGroup(group) {
-  return items.value.filter(item => item.group === group)
+  return selectorItems.value.filter(item => item.group === group)
 }
 
 function itemsInCategory(category) {
-  return items.value.filter(item => item.group === selectedGroup.value && item.category === category)
+  return selectorItems.value.filter(item => item.group === selectedGroup.value && categoryForPicker(item) === category)
 }
 
 function itemsInSubcategory(subcategory) {
-  return items.value.filter(item => {
-    if (item.group !== selectedGroup.value || item.category !== selectedCategory.value) return false
+  return selectorItems.value.filter(item => {
+    if (item.group !== selectedGroup.value || categoryForPicker(item) !== selectedCategory.value) return false
     if (subcategory === DIRECT_ITEMS_SUBCATEGORY) return !item.subcategory
     return item.subcategory === subcategory
   })
@@ -260,7 +298,7 @@ function openCurrentTarget(rule) {
     : targetVariationRow(rule)?.item
   if (item) {
     selectedGroup.value = item.group || ''
-    selectedCategory.value = item.category || ''
+    selectedCategory.value = categoryForPicker(item)
     selectedSubcategory.value = item.subcategory || (subcategoriesForCategory.value.length ? DIRECT_ITEMS_SUBCATEGORY : '')
     selectedItemId.value = item.id
     return
@@ -276,6 +314,7 @@ function openCurrentTarget(rule) {
 function openSelector(context, rule = null) {
   selectorContext.value = context
   selectorSearch.value = ''
+  periodDays.value = ''
   linkSingleVariation.value = rule?.targetType === 'variacao'
   editingRuleId.value = rule?.id || null
   resetSelectorPath()
@@ -297,6 +336,14 @@ function closeSelector() {
   if (selectorSaving.value) return
   selectorOpen.value = false
   editingRuleId.value = null
+  onAlternativeSelected = null
+}
+
+function openAlternativeSelector(primary, current, onSelected) {
+  alternativePrimary.value = primary
+  onAlternativeSelected = onSelected
+  const variation = current && alternateVariations.value.find(row => row.id === current.variationId)
+  openSelector('alternative', variation ? makeVariationTarget(variation, itemById.value.get(variation.itemId)) : null)
 }
 
 function setModalTarget(target) {
@@ -314,10 +361,10 @@ function chooseSearchTarget(target) {
   if (target.itemId) {
     const item = itemById.value.get(target.itemId)
     selectedGroup.value = item.group || ''
-    selectedCategory.value = item.category || ''
+    selectedCategory.value = categoryForPicker(item)
     selectedSubcategory.value = item.subcategory || (subcategoriesForCategory.value.length ? DIRECT_ITEMS_SUBCATEGORY : '')
     selectItem(item)
-    linkSingleVariation.value = target.targetType === 'variacao'
+    linkSingleVariation.value = selectingAlternative.value || target.targetType === 'variacao'
     selectorSearch.value = ''
   }
   setModalTarget(target)
@@ -330,6 +377,13 @@ function toggleVariationMode() {
 
 async function confirmSelector() {
   if (!modalSelectedTarget.value || selectorSaving.value) return
+  if (selectingPeriodicity.value) return saveSelectedPeriod()
+  if (selectingAlternative.value) {
+    if (!selectedAlternativeTarget.value) return
+    onAlternativeSelected?.(modalSelectedTarget.value.targetKey)
+    closeSelector()
+    return
+  }
   const { targetType, targetKey, targetLabel } = modalSelectedTarget.value
   const current = roleRules.value.find(rule => rule.id === editingRuleId.value)
   const needsCaList = targetType === 'item' && (approvedCaEdited.value || current?.targetType !== 'item' || current.targetKey !== targetKey)
@@ -366,6 +420,26 @@ async function confirmSelector() {
   }
 }
 
+async function saveSelectedPeriod() {
+  if (!isLoggedIn?.value || !selectedPeriodTarget.value || !validPeriodDays.value) return
+  selectorSaving.value = true
+  try {
+    const days = Number(periodDays.value)
+    if (existingPeriod.value) {
+      await editPeriodicity(existingPeriod.value.id, { days })
+    } else {
+      const result = await addPeriodicity(selectedPeriodTarget.value, days)
+      if (!result.ok) { error(result.error); return }
+    }
+    success('Periodicidade salva.')
+    selectorOpen.value = false
+  } catch (cause) {
+    error(cause.message || 'Não foi possível salvar a periodicidade.')
+  } finally {
+    selectorSaving.value = false
+  }
+}
+
 function selectGroup(group) {
   selectedGroup.value = group
   selectedCategory.value = ''
@@ -378,7 +452,7 @@ function selectCategory(category) {
   selectedCategory.value = category
   selectedSubcategory.value = ''
   selectedItemId.value = ''
-  setModalTarget(makeCategoryTarget(selectedGroup.value, category))
+  setModalTarget(category === NO_CATEGORY ? null : makeCategoryTarget(selectedGroup.value, category))
 }
 
 function selectSubcategory(subcategory) {
@@ -394,8 +468,8 @@ function selectItem(item) {
     approvedCas.value = []
     approvedCaEdited.value = true
   }
-  linkSingleVariation.value = false
-  setModalTarget(makeItemTarget(item))
+  linkSingleVariation.value = selectingAlternative.value
+  setModalTarget(selectingAlternative.value ? null : makeItemTarget(item))
 }
 
 function resetSelectorPath(level = 'root') {
@@ -417,7 +491,7 @@ function resetSelectorPath(level = 'root') {
   if (level === 'category') {
     selectedSubcategory.value = ''
     selectedItemId.value = ''
-    setModalTarget(makeCategoryTarget(selectedGroup.value, selectedCategory.value))
+    setModalTarget(selectedCategory.value === NO_CATEGORY ? null : makeCategoryTarget(selectedGroup.value, selectedCategory.value))
     return
   }
   selectedItemId.value = ''
@@ -431,14 +505,15 @@ const rulesForRole = computed(() => allRulesForRole.value.filter(rule => showIna
 const observationsByRule = computed(() => new Map(rulesForRole.value.map(rule => {
   const compatible = catalogRowsForTarget(items.value, variations.value, rule)
   if (!compatible.length) return [rule.id, ['Sem variação compatível']]
+  const epiVariations = compatible.filter(({ item }) => isEpiCatalogItem(item))
   let missingCa = 0
-  for (const { variation } of compatible) {
+  for (const { variation } of epiVariations) {
     const attributes = new Map(Object.entries({ ...variation.extras, ...variation.values })
       .map(([key, value]) => [normalizeSearchText(key), String(value ?? '').trim()]))
     if (!['ca', 'numero ca', 'numero do ca', 'certificado de aprovacao'].some(key => attributes.get(key))) missingCa++
   }
   const observations = []
-  if (missingCa) observations.push(missingCa === compatible.length ? 'CA pendente' : `${missingCa} de ${compatible.length} variações sem CA`)
+  if (missingCa) observations.push(missingCa === epiVariations.length ? 'CA pendente' : `${missingCa} de ${epiVariations.length} variações sem CA`)
   return [rule.id, observations]
 })))
 function automaticObservations(rule) {
@@ -508,10 +583,11 @@ function setRuleQuantityValue(rule, value) {
     </header>
 
     <nav class="flex flex-wrap gap-2" aria-label="Visões da gestão de EPIs">
-      <button v-for="option in [{ key: 'overview', label: 'Visão geral' }, { key: 'general', label: 'Controle geral' }, { key: 'role', label: 'Por cargo' }]" :key="option.key" type="button" class="min-h-10 rounded-lg border px-4 py-2 text-sm font-semibold" :class="view === option.key ? 'border-primary-600 bg-primary-600 text-[var(--ds-primary-text)]' : 'border-gray-200 bg-white text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200'" :aria-pressed="view === option.key" @click="view = option.key">{{ option.label }}</button>
+      <button v-for="option in [{ key: 'overview', label: 'Visão geral' }, { key: 'general', label: 'Controle geral' }, { key: 'periodicity', label: 'Periodicidades' }, { key: 'role', label: 'Por cargo' }]" :key="option.key" type="button" class="min-h-10 rounded-lg border px-4 py-2 text-sm font-semibold" :class="view === option.key ? 'border-primary-600 bg-primary-600 text-[var(--ds-primary-text)]' : 'border-gray-200 bg-white text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200'" :aria-pressed="view === option.key" @click="view = option.key">{{ option.label }}</button>
     </nav>
 
-    <EpiGeneralControl v-if="view === 'general'" @open-role="showRole" />
+    <EpiGeneralControl v-if="view === 'general'" @open-role="showRole" @open-periodicity="view = 'periodicity'" @pick-alternative="openAlternativeSelector" />
+    <EpiGeneralControl v-else-if="view === 'periodicity'" periodicity-mode @add-periodicity="openSelector('periodicity')" />
     <EpiOverview v-if="view === 'overview'" @open-role="showRole" />
 
     <template v-if="view === 'role'">
@@ -659,9 +735,10 @@ function setRuleQuantityValue(rule, value) {
           <header class="flex flex-wrap items-start justify-between gap-3 border-b border-gray-200 p-4 dark:border-gray-700">
             <div>
               <p class="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                {{ editingRuleId ? 'Editar EPI do cargo' : selectorContext === 'rule' ? 'Selecionar EPI para cargo' : 'Selecionar EPI para periodicidade' }}
+                {{ selectingAlternative ? 'EPI alternativo' : selectingPeriodicity ? 'Periodicidades' : editingRuleId ? 'Editar EPI do cargo' : 'Selecionar EPI para cargo' }}
               </p>
-              <h3 class="mt-1 text-lg font-semibold text-gray-900 dark:text-gray-100">{{ editingRuleId ? 'Alterar item vinculado' : selectedRoleName }}</h3>
+              <h3 class="mt-1 text-lg font-semibold text-gray-900 dark:text-gray-100">{{ selectorContext !== 'rule' ? 'Selecionar EPI no catálogo' : editingRuleId ? 'Alterar item vinculado' : selectedRoleName }}</h3>
+              <p v-if="selectingAlternative" class="mt-1 text-sm text-gray-500 dark:text-gray-400">Escolha uma variação com CA e unidade {{ alternativePrimary.unit }}.</p>
               <p v-if="editingRuleId" class="mt-1 text-sm text-gray-500 dark:text-gray-400">Escolha outro item ou variação para a regra.</p>
             </div>
             <button
@@ -675,7 +752,7 @@ function setRuleQuantityValue(rule, value) {
             <input
               v-model="selectorSearch"
               type="search"
-              placeholder="Pesquisar grupo, categoria, item ou variação..."
+              :placeholder="selectorContext !== 'rule' ? 'Pesquisar EPI, modelo ou CA…' : 'Pesquisar grupo, categoria, item ou variação...'"
               class="ds-input w-full"
             />
           </div>
@@ -699,6 +776,7 @@ function setRuleQuantityValue(rule, value) {
                 </template>
                 <span v-else class="mt-1 block text-sm font-semibold">{{ readableTargetLabel(target) }}</span>
               </button>
+              <p v-if="!modalSearchTargets.length" class="text-sm text-gray-500 dark:text-gray-400">Nenhum resultado encontrado.</p>
             </div>
 
             <div v-else class="space-y-4">
@@ -735,6 +813,7 @@ function setRuleQuantityValue(rule, value) {
               </div>
 
               <div v-if="!selectedItemId && !selectedGroup" class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                <p v-if="!groups.length" class="col-span-full p-4 text-sm text-gray-500 dark:text-gray-400">Nenhuma variação elegível encontrada.</p>
                 <button
                   v-for="group in groups"
                   :key="group"
@@ -818,14 +897,15 @@ function setRuleQuantityValue(rule, value) {
                   <div>
                     <h3 class="text-sm font-semibold">{{ selectedItem.name }}</h3>
                     <p class="text-xs text-gray-500 dark:text-gray-400">
-                      {{ linkSingleVariation ? 'Escolha uma variação específica.' : 'Marque as variações para liberar seus CAs. Outros tamanhos com o mesmo CA também ficam disponíveis.' }}
+                      {{ selectingPeriodicity ? (linkSingleVariation ? 'Prazo para a variação selecionada.' : 'Prazo para todas as variações deste EPI.') : linkSingleVariation ? 'Escolha uma variação específica.' : 'Marque as variações para liberar seus CAs. Outros tamanhos com o mesmo CA também ficam disponíveis.' }}
                     </p>
                   </div>
-                  <button type="button" class="text-xs font-semibold text-primary-700 hover:underline dark:text-primary-300" @click="toggleVariationMode">
-                    {{ linkSingleVariation ? 'Vincular ao item com CAs aceitos' : 'Vincular uma única variação' }}
+                  <button v-if="!selectingAlternative" type="button" class="text-xs font-semibold text-primary-700 hover:underline dark:text-primary-300" @click="toggleVariationMode">
+                    {{ selectingPeriodicity ? (linkSingleVariation ? 'Usar o item inteiro' : 'Escolher variação') : linkSingleVariation ? 'Vincular ao item com CAs aceitos' : 'Vincular uma única variação' }}
                   </button>
                 </div>
                 <EpiVariationChoices
+                  v-if="!selectingPeriodicity || linkSingleVariation"
                   :item="selectedItem"
                   :variations="variationsForSelectedItem"
                   :allowed-cas="approvedCas"
@@ -846,17 +926,21 @@ function setRuleQuantityValue(rule, value) {
                 <p class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ targetVariationRow(modalSelectedTarget).item.name }}</p>
                 <AttributeBadges class="mt-1" :item="targetVariationRow(modalSelectedTarget).item" :variation="targetVariationRow(modalSelectedTarget).variation" compact />
               </template>
-              <p v-else class="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">{{ modalSelectedLabel }}</p>
-              <p v-if="modalSelectedTarget?.targetType === 'item' && approvedCas.length" class="text-xs text-gray-600 dark:text-gray-300">
+              <p v-else class="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">{{ selectingAlternative ? 'Selecione uma variação' : selectingPeriodicity && !selectedPeriodTarget ? 'Selecione um item ou uma variação' : modalSelectedLabel }}</p>
+              <p v-if="selectorContext === 'rule' && modalSelectedTarget?.targetType === 'item' && approvedCas.length" class="text-xs text-gray-600 dark:text-gray-300">
                 CAs aceitos · {{ approvedCas.join(', ') }}
               </p>
             </div>
+            <label v-if="selectingPeriodicity && selectedPeriodTarget" class="ml-auto">
+              <span class="ds-label">Prazo em dias</span>
+              <input v-model="periodDays" type="number" min="1" step="1" class="ds-input w-24" @keydown.enter.prevent="confirmSelector" />
+            </label>
             <button
               type="button"
               class="rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-[var(--ds-primary-text)] hover:bg-primary-700 disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-700 dark:disabled:bg-gray-700 dark:disabled:text-gray-300"
-              :disabled="!modalSelectedTarget || selectorSaving"
+              :disabled="!modalSelectedTarget || selectorSaving || (selectingPeriodicity && (!selectedPeriodTarget || !validPeriodDays)) || (selectingAlternative && !selectedAlternativeTarget)"
               @click="confirmSelector"
-            >{{ selectorSaving ? 'Salvando...' : editingRuleId ? 'Salvar EPI' : 'Vincular ao cargo' }}</button>
+            >{{ selectorSaving ? 'Salvando...' : selectingAlternative ? 'Usar como alternativa' : selectingPeriodicity ? 'Salvar periodicidade' : editingRuleId ? 'Salvar EPI' : 'Vincular ao cargo' }}</button>
           </footer>
         </section>
     </AppDialog>

@@ -22,6 +22,7 @@ export default defineConfig(({ mode }) => {
       }],
     },
   ],
+  optimizeDeps: { entries: ['index.html'], include: ['exceljs'] },
   build: {
     rollupOptions: {
       output: {
