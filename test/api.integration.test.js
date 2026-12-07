@@ -757,6 +757,61 @@ test('API sobe, protege escrita e executa o fluxo critico de estoque', { timeout
   assert.equal(epiRules.data.find(row => row.id === epiRule.data.id).days, 0)
   assert.equal(epiRules.data.find(row => row.id === epiRule.data.id).usageReason, 'Motivo atualizado')
 
+  const hearingItems = await Promise.all(['Protetor auditivo', 'Abafador de ruídos'].map(name =>
+    jsonRequest(url, '/api/items', { token, body: { name, group: 'EPI', category: 'Proteção Auditiva', unit: 'PC' } })
+  ))
+  assert.deepEqual(hearingItems.map(item => item.response.status), [200, 200])
+  const [plug, earmuff] = hearingItems.map(item => item.data)
+  const concha = await jsonRequest(url, '/api/items/variations', {
+    token, body: { itemId: earmuff.id, values: { CA: '48.054' }, stock: 2 },
+  })
+  assert.equal(concha.response.status, 200)
+  const hearingRule = await jsonRequest(url, '/api/epis/role-rules', {
+    token, body: { roleName: 'Operador Atualizado', targetType: 'item', targetKey: plug.id, days: 90 },
+  })
+  assert.equal(hearingRule.response.status, 200)
+  const updateAlternative = (rule, alternativeVariationId) => jsonRequest(url, `/api/epis/role-rules/${rule.data.id}`, {
+    token, method: 'PUT', body: { alternativeVariationId },
+  })
+  assert.equal((await updateAlternative(hearingRule, incompatibleVariation.data.id)).response.status, 400)
+  assert.equal((await updateAlternative(epiRule, concha.data.id)).response.status, 400)
+  const otherRespirator = await jsonRequest(url, '/api/items', {
+    token, body: { name: 'Respirador alternativo', group: 'EPI', unit: 'UN' },
+  })
+  assert.equal(otherRespirator.response.status, 200)
+  const respiratorVariation = await jsonRequest(url, '/api/items/variations', {
+    token, body: { itemId: otherRespirator.data.id, values: { CA: '1235' } },
+  })
+  assert.equal(respiratorVariation.response.status, 200)
+  const respiratorAlternative = await updateAlternative(epiRule, respiratorVariation.data.id)
+  assert.equal(respiratorAlternative.response.status, 200)
+  assert.deepEqual(respiratorAlternative.data.alternative, {
+    variationId: respiratorVariation.data.id, itemId: otherRespirator.data.id, ca: '1235',
+  })
+  assert.equal((await updateAlternative(epiRule, null)).response.status, 200)
+  const hearingUpdated = await updateAlternative(hearingRule, concha.data.id)
+  assert.equal(hearingUpdated.response.status, 200)
+  assert.deepEqual(hearingUpdated.data.alternative, { variationId: concha.data.id, itemId: earmuff.id, ca: '48054' })
+  const hearingCleared = await updateAlternative(hearingRule, null)
+  assert.equal(hearingCleared.response.status, 200)
+  assert.equal(hearingCleared.data.alternative, null)
+  const conchaPeriod = await jsonRequest(url, '/api/epis/periodicities', {
+    token, body: { targetType: 'item', targetKey: earmuff.id, days: 180 },
+  })
+  assert.equal(conchaPeriod.response.status, 200)
+  assert.equal(conchaPeriod.data.days, 180)
+  const batchAlternative = changes => jsonRequest(url, '/api/epis/role-rules/batch', {
+    token, method: 'PUT', body: { changes },
+  })
+  const linkConcha = { id: hearingRule.data.id, previousAlternativeVariationId: null, alternativeVariationId: concha.data.id }
+  const invalidConcha = { ...linkConcha, id: epiRule.data.id }
+  assert.equal((await batchAlternative([linkConcha, invalidConcha])).response.status, 400)
+  const linked = await batchAlternative([linkConcha])
+  assert.equal(linked.response.status, 200)
+  assert.equal(linked.data[0].alternative.variationId, concha.data.id)
+  assert.equal(linked.data[0].days, 90)
+  assert.equal((await batchAlternative([linkConcha])).response.status, 409)
+
   const epiLine = {
     itemId: epiItem.data.id,
     variationId: epiVariation.data.id,
@@ -822,6 +877,18 @@ test('API sobe, protege escrita e executa o fluxo critico de estoque', { timeout
   const epiStockAfterRepeat = await jsonRequest(url, '/api/items/variations')
   assert.equal(epiStockAfterRepeat.data.find(row => row.id === epiVariation.data.id).stock, 2)
   assert.equal(epiStockAfterRepeat.data.find(row => row.id === epiVariation.data.id).stockConfirmed, true)
+  const newest = epiBatch.data.movements[0]
+  const earlierDate = new Date(Date.parse(newest.date) - 86_400_000).toISOString()
+  const retroactive = await jsonRequest(url, '/api/movements/batch', {
+    token: operatorToken,
+    body: { type: 'saida', items: [{ ...epiLine, qty: 1 }], fields: { ...epiFields, date: earlierDate } },
+  })
+  assert.equal(retroactive.response.status, 200)
+  assert.equal(retroactive.data.movements[0].date, earlierDate)
+  assert.equal(retroactive.data.movements[0].stockAfter, 5)
+  assert.equal(retroactive.data.movements[0].currentStock, 1)
+  const reconciled = await jsonRequest(url, '/api/movements')
+  assert.equal(reconciled.data.find(row => row.id === newest.id).stockAfter, 1)
 
   const directPhotoBytes = Buffer.from([0xff, 0xd8, 0x02, 0xff, 0xd9])
   const visitorCannotUploadVariationPhoto = await fetch(`${url}/api/photo-batches/variation/${variation.data.id}/image`, {
@@ -1026,7 +1093,7 @@ test('API sobe, protege escrita e executa o fluxo critico de estoque', { timeout
   assert.equal(inspectionAfterDelete.prepare('SELECT id FROM movements WHERE id = ?').get(movement.data.id), undefined)
   assert.equal(inspectionAfterDelete.prepare('SELECT COUNT(*) AS count FROM movement_batch_requests WHERE request_id = ?').get(batchBody.requestId).count, 1)
   assert.equal(inspectionAfterDelete.prepare('SELECT source_photo_id FROM variation_photos WHERE variation_id = ?').pluck().get('var_photo_api'), latestPhotoId)
-  assert.equal(inspectionAfterDelete.pragma('user_version', { simple: true }), 9)
+  assert.equal(inspectionAfterDelete.pragma('user_version', { simple: true }), 11)
   inspectionAfterDelete.close()
 
   const deletedVariation = await jsonRequest(url, `/api/items/variations/${variation.data.id}`, {

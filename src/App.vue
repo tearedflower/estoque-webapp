@@ -397,7 +397,10 @@ watch(user, (newUser, oldUser) => {
 })
 
 const scrollPositions = {}
-watch(activeTab, (_, previous) => { scrollPositions[previous] = window.scrollY }, { flush: 'sync' })
+watch(activeTab, (tab, previous) => {
+  scrollPositions[previous] = window.scrollY
+  if (previous === 'movimentacoes' && tab !== previous) requestedMovementPrefill.value = null
+}, { flush: 'sync' })
 watch(activeTab, async value => {
   await nextTick()
   requestAnimationFrame(() => window.scrollTo(0, scrollPositions[value] || 0))
@@ -685,6 +688,7 @@ function navigateTab(target) {
     })
     return
   }
+  if (tab === 'movimentacoes') requestedMovementPrefill.value = null
   if (tab === 'movimentacoes' && options.subTab) {
     const search = options.search || ''
     if (['entrada', 'saida'].includes(options.subTab)) {

@@ -24,7 +24,7 @@ import AppDialog from '../components/ui/AppDialog.vue'
 import AppModal from '../components/ui/AppModal.vue'
 import SectionTabs from '../components/ui/SectionTabs.vue'
 import { normalizeSearchText as normalizeText } from '../utils/globalSearch.js'
-import { formatRecentDateTime } from '../utils/recentDateTime.js'
+import { formatRecentDateTime, movementDateFields, todayInputValue } from '../utils/recentDateTime.js'
 import { buildMovementRows, filterMovementRows } from '../utils/movementPicker.js'
 import { movementHistoryCsv } from '../utils/movementHistoryCsv.js'
 
@@ -138,6 +138,7 @@ const qtyInputEl = ref(null)
 const destSearchInputEl = ref(null)
 const supplierListEl = ref(null)
 
+const exitDate = ref(todayInputValue())
 const form = ref({
   qty: '',
   supplier: '',
@@ -194,6 +195,7 @@ const quickExitDestinationId = ref('')
 const quickExitDestinationName = ref('')
 const quickExitDestinationOther = ref(false)
 const quickExitNote = ref('')
+const quickExitDate = ref(todayInputValue())
 const quickExitQueue = ref([])
 const quickExitPending = ref(false)
 const quickExitAttempted = ref(false)
@@ -205,6 +207,7 @@ function resetFlow() {
   selectedItem.value = null
   selectedVariation.value = null
   form.value = { qty: '', supplier: '', unitCost: '', requestedBy: '', requestedByPersonId: '', destination: '', docRef: '', note: '' }
+  exitDate.value = todayInputValue()
   personSelectVal.value = ''
   destSelectVal.value = ''
   movementDestinationId.value = ''
@@ -357,7 +360,14 @@ watch(() => props.initialSubTab, tab => {
 
 watch(
   [() => props.prefillMovement, () => items.value.length, () => variations.value.length, () => activeDestinations.value.length],
-  ([prefill]) => applyMovementPrefill(prefill),
+  ([prefill], [previous] = []) => {
+    if (!prefill && previous) {
+      appliedPrefillKey.value = ''
+      resetFlow()
+      return
+    }
+    applyMovementPrefill(prefill)
+  },
   { immediate: true }
 )
 
@@ -367,6 +377,7 @@ function resetCurrentItem() {
   selectedItem.value = null
   selectedVariation.value = null
   form.value = { qty: '', supplier: '', unitCost: '', requestedBy: '', requestedByPersonId: '', destination: '', docRef: '', note: '' }
+  exitDate.value = todayInputValue()
   personSelectVal.value = ''
   destSelectVal.value = ''
   movementDestinationId.value = ''
@@ -738,6 +749,7 @@ const formBlockReason = computed(() => {
   if (activeSubTab.value === 'saida' && !form.value.requestedBy.trim()) return 'Selecione quem retirou.'
   if (activeSubTab.value === 'saida' && !requestedPersonIsValid.value) return 'Quem retirou precisa ser uma pessoa cadastrada.'
   if (activeSubTab.value === 'saida' && !form.value.destination.trim()) return 'Selecione ou informe o destino.'
+  if (activeSubTab.value === 'saida' && (!exitDate.value || exitDate.value > todayInputValue())) return 'Informe uma data de retirada válida.'
   return ''
 })
 
@@ -881,7 +893,7 @@ async function confirmQuickEntryQueue() {
     const created = await addMovementBatch('entrada', quickEntryQueue.value, {})
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     successWithHistoryAction(`${created.length} entrada${created.length === 1 ? '' : 's'} registrada${created.length === 1 ? '' : 's'}.`)
     quickEntryQueue.value = []
@@ -1046,6 +1058,10 @@ function clearQuickExitQueue() {
 
 async function confirmQuickExitQueue() {
   if (quickExitPending.value || !quickExitQueue.value.length) return
+  if (!quickExitDate.value || quickExitDate.value > todayInputValue()) {
+    error('Informe uma data de retirada válida.')
+    return
+  }
   const totals = new Map()
   for (const line of quickExitQueue.value) totals.set(line.variationId, (totals.get(line.variationId) || 0) + Number(line.qty || 0))
   for (const [variationId, qty] of totals.entries()) {
@@ -1058,14 +1074,15 @@ async function confirmQuickExitQueue() {
   }
   try {
     quickExitPending.value = true
-    const created = await addMovementBatch('saida', quickExitQueue.value, {})
+    const created = await addMovementBatch('saida', quickExitQueue.value, movementDateFields(quickExitDate.value))
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     for (const movement of created) notifyStockAlert(movement)
     successWithHistoryAction(`${created.length} saída${created.length === 1 ? '' : 's'} registrada${created.length === 1 ? '' : 's'}.`)
     quickExitQueue.value = []
+    quickExitDate.value = todayInputValue()
     nextTick(() => focusRef(quickExitSearchInputEl))
   } catch (e) {
     error(e.message)
@@ -1126,10 +1143,11 @@ async function confirmCurrentMovement() {
   try {
     confirmPending.value = true
     await ensureSuppliersForLines([line])
-    const created = await addMovementBatch(activeSubTab.value, [line], {})
+    const fields = activeSubTab.value === 'saida' ? movementDateFields(exitDate.value) : {}
+    const created = await addMovementBatch(activeSubTab.value, [line], fields)
     for (const movement of created) {
       const updatedVar = variations.value.find(v => v.id === movement.variationId)
-      if (updatedVar) { updatedVar.stock = movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
+      if (updatedVar) { updatedVar.stock = movement.currentStock ?? movement.stockAfter; updatedVar.stockConfirmed = movement.stockConfirmed !== false }
     }
     for (const movement of created) notifyStockAlert(movement)
 
@@ -1166,13 +1184,15 @@ function variationLabel(v, item) {
 function notifyStockAlert(movement) {
   const variation = variations.value.find(v => v.id === movement.variationId)
   const item = items.value.find(i => i.id === movement.itemId)
-  const status = stockAlertTransition(movement, variation, item)
+  const stockAfter = movement.currentStock ?? movement.stockAfter
+  const stockBefore = movement.currentStockBefore ?? movement.stockBefore
+  const status = stockAlertTransition({ ...movement, stockBefore, stockAfter }, variation, item)
   if (!status) return
   const detail = variation ? ` (${variationLabel({ ...variation, values: movement.variationValues, extras: movement.variationExtras }, item)})` : ''
   const unit = movement.itemUnit || item?.unit || ''
   error(status === 'zero'
     ? `${movement.itemName || item?.name || 'Produto'}${detail} ficou sem estoque.`
-    : `${movement.itemName || item?.name || 'Produto'}${detail} entrou em alerta de estoque: ${movement.stockAfter} ${unit}.`
+    : `${movement.itemName || item?.name || 'Produto'}${detail} entrou em alerta de estoque: ${stockAfter} ${unit}.`
   )
 }
 
@@ -1969,6 +1989,11 @@ defineExpose({
             </div>
           </template>
 
+          <label v-if="activeSubTab === 'saida'" class="block max-w-52">
+            <span class="ds-label">Data da retirada</span>
+            <input v-model="exitDate" :max="todayInputValue()" type="date" class="ds-input w-full" required />
+          </label>
+
           <!-- Observação (both) -->
           <div class="md:col-span-2">
             <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Observação</label>
@@ -2519,6 +2544,10 @@ defineExpose({
           </div>
 
           <div class="border-t border-gray-200 p-4 dark:border-gray-700">
+            <label class="mb-3 block">
+              <span class="ds-label">Data da retirada</span>
+              <input v-model="quickExitDate" :max="todayInputValue()" type="date" class="ds-input w-full" :disabled="quickExitPending" required />
+            </label>
             <button
               type="button"
               class="w-full rounded-lg px-4 py-2.5 text-sm font-medium transition-colors"

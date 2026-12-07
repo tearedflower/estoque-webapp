@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import crypto from 'crypto'
 import db from '../db.js'
-import { epiVariationCa } from '../../src/utils/epiSheet.js'
+import { canUseEpiAlternative, epiVariationCa, isEpiCatalogItem } from '../../src/utils/epiSheet.js'
 import { normalizeSearchText } from '../../src/utils/globalSearch.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
 
@@ -68,8 +68,31 @@ function toRule(row) {
     observation: row.observation || '',
     active: !!row.active,
     allowedCas: row.allowed_cas == null ? null : JSON.parse(row.allowed_cas),
+    alternative: row.alternative ? JSON.parse(row.alternative) : null,
+    historicalAlternative: row.historical_alternative ? JSON.parse(row.historical_alternative) : null,
     requiredAttributes: row.required_attributes == null ? null : JSON.parse(row.required_attributes),
   }
+}
+
+function ruleAlternative(id, target) {
+  if (id == null) return { value: null }
+  if (typeof id !== 'string' || !id.trim()) return { error: 'Selecione uma variação de EPI.' }
+  const primary = target.targetType === 'item'
+    ? db.prepare('SELECT id, group_name AS "group", category, unit FROM items WHERE id = ?').get(target.targetKey)
+    : target.targetType === 'variacao'
+      ? db.prepare('SELECT i.id, i.group_name AS "group", i.category, i.unit FROM items i JOIN variations v ON v.item_id = i.id WHERE v.id = ?').get(target.targetKey)
+      : null
+  if (!isEpiCatalogItem(primary)) return { error: 'O EPI principal precisa ser um item ou uma variação do catálogo de EPIs.' }
+  const row = db.prepare(`
+    SELECT i.id, i.name, i.group_name AS "group", i.category, i.unit, v.vals, v.extras
+    FROM variations v JOIN items i ON i.id = v.item_id
+    WHERE v.id = ? AND v.active = 1 AND i.active = 1
+  `).get(id)
+  const variation = row && { values: JSON.parse(row.vals), extras: JSON.parse(row.extras) }
+  if (!canUseEpiAlternative(primary, row, variation)) {
+    return { error: 'Selecione uma variação ativa de outro EPI, com CA cadastrado e a mesma unidade do EPI principal.' }
+  }
+  return { value: JSON.stringify({ variationId: id, itemId: row.id, ca: epiVariationCa(variation.values, variation.extras) }) }
 }
 
 function toPeriodicity(row) {
@@ -122,14 +145,20 @@ router.post('/role-rules', requireAuth, requireAdmin, (req, res) => {
 
 router.put(['/role-rules/periods', '/role-rules/batch'], requireAuth, requireAdmin, (req, res) => {
   const changes = req.body.changes
-  const fields = ['days', 'quantity', 'active']
-  const valid = (key, value) => key === 'active' ? typeof value === 'boolean' : Number.isSafeInteger(value) && value >= (key === 'quantity' ? 1 : 0)
+  const fields = ['days', 'quantity', 'active', 'alternativeVariationId']
+  const previousField = key => `previous${key[0].toUpperCase()}${key.slice(1)}`
+  const valid = (key, value) => {
+    if (key === 'active') return typeof value === 'boolean'
+    if (key === 'alternativeVariationId') return value === null || (typeof value === 'string' && Boolean(value.trim()))
+    return Number.isSafeInteger(value) && value >= (key === 'quantity' ? 1 : 0)
+  }
+  const allowedFields = new Set(['id', ...fields, ...fields.map(previousField)])
   if (!Array.isArray(changes) || !changes.length || changes.length > 10000 || changes.some(row =>
     !row || typeof row.id !== 'string' || !row.id.trim() ||
     !fields.some(key => Object.hasOwn(row, key)) ||
-    Object.keys(row).some(key => !['id', 'days', 'previousDays', 'quantity', 'previousQuantity', 'active', 'previousActive'].includes(key)) ||
+    Object.keys(row).some(key => !allowedFields.has(key)) ||
     fields.some(key => {
-      const previous = `previous${key[0].toUpperCase()}${key.slice(1)}`
+      const previous = previousField(key)
       return (Object.hasOwn(row, key) || Object.hasOwn(row, previous)) && (!valid(key, row[key]) || !valid(key, row[previous]))
     })
   ) || new Set(changes.map(row => row.id)).size !== changes.length) {
@@ -138,21 +167,28 @@ router.put(['/role-rules/periods', '/role-rules/batch'], requireAuth, requireAdm
   try {
     const updated = db.transaction(() => {
       const find = db.prepare('SELECT * FROM epi_role_rules WHERE id = ?')
-      const update = db.prepare('UPDATE epi_role_rules SET days = ?, quantity = ?, active = ? WHERE id = ?')
+      const update = db.prepare('UPDATE epi_role_rules SET days = ?, quantity = ?, active = ?, alternative = ? WHERE id = ?')
       return changes.map(change => {
         const current = find.get(change.id)
         if (!current || (!current.active && change.active !== true) || fields.some(key => Object.hasOwn(change, key) &&
-          (key === 'active' ? !!current[key] : current[key]) !== change[`previous${key[0].toUpperCase()}${key.slice(1)}`])) {
+          (key === 'active' ? !!current.active : key === 'alternativeVariationId'
+            ? (current.alternative ? JSON.parse(current.alternative).variationId : null)
+            : current[key]) !== change[previousField(key)])) {
           throw Object.assign(new Error('Um vínculo mudou desde a revisão. Recarregue os dados e tente novamente.'), { status: 409 })
         }
         const next = { ...current, days: change.days ?? current.days, quantity: change.quantity ?? current.quantity, active: change.active === undefined ? current.active : Number(change.active) }
-        update.run(next.days, next.quantity, next.active, change.id)
+        if (Object.hasOwn(change, 'alternativeVariationId')) {
+          const alternative = ruleAlternative(change.alternativeVariationId, { targetType: current.target_type, targetKey: current.target_key })
+          if (alternative.error) throw Object.assign(new Error(alternative.error), { status: 400 })
+          next.alternative = alternative.value
+        }
+        update.run(next.days, next.quantity, next.active, next.alternative, change.id)
         return toRule(next)
       })
     }).immediate()
     res.json(updated)
   } catch (cause) {
-    if (cause.status === 409) return res.status(409).json({ error: cause.message })
+    if (cause.status === 400 || cause.status === 409) return res.status(cause.status).json({ error: cause.message })
     throw cause
   }
 })
@@ -247,6 +283,10 @@ router.put('/role-rules/:id', requireAuth, requireAdmin, (req, res) => {
   const filters = readRuleFilters(req.body, current)
   if (filters.error) return res.status(400).json({ error: filters.error })
   const changedTarget = target.targetType !== current.target_type || target.targetKey !== current.target_key
+  const alternative = Object.hasOwn(req.body, 'alternativeVariationId')
+    ? ruleAlternative(req.body.alternativeVariationId, target)
+    : changedTarget ? { value: null } : { value: current.alternative }
+  if (alternative.error) return res.status(400).json({ error: alternative.error })
   if (target.targetType === 'item' && (changedTarget || Object.hasOwn(req.body, 'allowedCas'))) {
     const approval = approvedCasForItem(target.targetKey, req.body.allowedCas)
     if (approval.error) return res.status(400).json({ error: approval.error })
@@ -263,8 +303,8 @@ router.put('/role-rules/:id', requireAuth, requireAdmin, (req, res) => {
   if (dup) return res.status(409).json({ error: 'Este EPI ja esta vinculado ao cargo.' })
 
   db.prepare(`
-    UPDATE epi_role_rules SET role_name=?, target_type=?, target_key=?, target_label=?, days=?, quantity=?, active=?, usage_reason=?, observation=?, required_attributes=?, allowed_cas=? WHERE id=?
-  `).run(roleName, target.targetType, target.targetKey, target.targetLabel, days, quantity, (req.body.active ?? !!current.active) ? 1 : 0, usageReason.trim(), observation.trim(), filters.attributes, filters.cas, req.params.id)
+    UPDATE epi_role_rules SET role_name=?, target_type=?, target_key=?, target_label=?, days=?, quantity=?, active=?, usage_reason=?, observation=?, required_attributes=?, allowed_cas=?, alternative=?, historical_alternative=? WHERE id=?
+  `).run(roleName, target.targetType, target.targetKey, target.targetLabel, days, quantity, (req.body.active ?? !!current.active) ? 1 : 0, usageReason.trim(), observation.trim(), filters.attributes, filters.cas, alternative.value, changedTarget ? null : current.historical_alternative, req.params.id)
 
   res.json(toRule(db.prepare('SELECT * FROM epi_role_rules WHERE id = ?').get(req.params.id)))
 })

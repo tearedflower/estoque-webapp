@@ -102,7 +102,7 @@ test('migração versionada cria backup antes de alterar um banco existente', { 
   backupDb.close()
 
   const migratedDb = new Database(dbPath, { readonly: true })
-  assert.equal(migratedDb.pragma('user_version', { simple: true }), 9)
+  assert.equal(migratedDb.pragma('user_version', { simple: true }), 11)
   assert.ok(migratedDb.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'expires_at'))
   assert.ok(migratedDb.prepare('PRAGMA table_info(items)').all().some(column => column.name === 'active'))
   assert.ok(migratedDb.prepare('PRAGMA table_info(items)').all().some(column => column.name === 'min_stock_defined'))
@@ -117,5 +117,6 @@ test('migração versionada cria backup antes de alterar um banco existente', { 
   assert.ok(migratedDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'variation_photos'").get())
   assert.ok(migratedDb.prepare('PRAGMA table_info(epi_role_rules)').all().some(column => column.name === 'quantity'))
   assert.equal(migratedDb.prepare("SELECT quantity FROM epi_role_rules WHERE id = 'legacy_rule'").pluck().get(), 1)
+  assert.equal(migratedDb.prepare("SELECT alternative FROM epi_role_rules WHERE id = 'legacy_rule'").pluck().get(), null)
   migratedDb.close()
 })
